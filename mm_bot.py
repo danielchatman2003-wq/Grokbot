@@ -315,7 +315,8 @@ class MarketMaker(OBIBot):
                     return
                 lat += f" | round trip {rt:,.0f}us"
             self.stats["creates"] += 1
-            print(f"[mm] {self._t()} QUOTE {side.upper()} {self.size} @ {price:.4f} | {lat}")
+            what = f"BID for YES @ {price:.3f}" if side == "bid" else f"BID for NO @ {1 - price:.3f}"
+            print(f"[mm] {self._t()} QUOTE {what} | {lat}")
         finally:
             q.busy = False
 
@@ -351,7 +352,8 @@ class MarketMaker(OBIBot):
                     self.stats["errors"] += 1
                     print(f"[mm] cancel {side} failed: {r}")
             self.stats["cancels"] += 1
-            print(f"[mm] {self._t()} PULL {side.upper()} @ {q.price} | fair {self.last_fair:.3f} | {lat}")
+            what = f"YES bid @ {q.price}" if side == "bid" or q.price is None else f"NO bid @ {1 - q.price:.3f}"
+            print(f"[mm] {self._t()} PULL {what} | fair YES {self.last_fair:.3f} | {lat}")
             q.order_id = q.price = None
             q.count = 0
         finally:
@@ -395,9 +397,10 @@ class MarketMaker(OBIBot):
              "markouts": {}, "inv_after": self.inv}
         self.fills.append(f)
         self.pending_markouts.append(f)
-        print(f"[mm] {self._t()} FILL ({source}) {'BOUGHT' if side == 'bid' else 'SOLD'} {count:g} YES @ "
-              f"{price:.4f} | fair {fair:.3f} ({100 * f['edge']:+.1f}c) | Kalshi mid {mid:.3f} "
-              f"({100 * f['edge_mid']:+.1f}c) | inventory {self.inv:+g}")
+        what = f"BUY {count:g} YES @ {price:.3f}" if side == "bid" else f"BUY {count:g} NO @ {1 - price:.3f}"
+        print(f"[mm] {self._t()} FILL ({source}) {what} | fair YES {fair:.3f} ({100 * f['edge']:+.1f}c) | "
+              f"Kalshi mid YES {mid:.3f} ({100 * f['edge_mid']:+.1f}c) | net position "
+              f"{'%g YES' % self.inv if self.inv >= 0 else '%g NO' % -self.inv}")
 
     def size_at(self, side: str, price: float) -> float:
         """Contracts already resting at this YES price on our side (we join behind them)."""
