@@ -247,6 +247,10 @@ class TwapMM:
 
     async def amend(self, slot: str, px: float, count: float) -> None:
         o = self.orders[slot]
+        if o is None:
+            # filled (or pulled) between launching this task and it starting to run. Live:
+            # a fill landing in that gap raised TypeError and counted toward the halt.
+            return
         if not self.live:
             o["price"], o["count"] = px, count
             return
