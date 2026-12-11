@@ -4,6 +4,9 @@ Single asyncio thread. The price-to-order path has no sleeps, timers or batching
 every Coinbase trade, BRTI tick or order-book change calls evaluate() directly, and
 if the edge clears the threshold the IOC order is sent right there.
 
+Fair value is centred on the real-time rolling 60s BRTI average (strike and settlement
+are both 60s averages), recomputed on every tick.
+
 Off the hot path (background tasks): volatility refresh every 5s, market rollover
 check every 2s, status line every 5s.
 
@@ -17,7 +20,7 @@ from datetime import datetime
 
 import websockets
 
-from fair_value import calculate_vol_from_prices, fee, settlement_fair_yes
+from fair_value import calculate_vol_from_prices, fee, rolling_avg_fair_yes
 from kalshi_client import KalshiREST, filled_count, signed_headers
 from price_feeds import KALSHI_WS_PATH, KALSHI_WS_URL, PriceState, start_feeds
 
@@ -59,7 +62,8 @@ class Bot:
         if st.age("brti") > MAX_FEED_AGE_S:
             return
         price = st.estimated_brti()
-        if price is None or not self.yes_bids or not self.no_bids:
+        roll = st.rolling_avg_live()
+        if price is None or roll is None or not self.yes_bids or not self.no_bids:
             return
         now_ms = time.time() * 1000
         seconds_left = (self.close_ms - now_ms) / 1000
@@ -70,7 +74,7 @@ class Bot:
         if seconds_left < 60:
             start = self.close_ms - 60_000
             window = [p for t, p in st.brti_1s if start <= t < self.close_ms]
-        fair = settlement_fair_yes(price, self.strike, seconds_left, self.vol, window)
+        fair = rolling_avg_fair_yes(roll, price, self.strike, seconds_left, self.vol, window)
 
         yes_ask = round(1 - max(self.no_bids), 4)
         no_ask = round(1 - max(self.yes_bids), 4)
@@ -89,7 +93,7 @@ class Bot:
         if time.monotonic() - self.last_order_t < MIN_ORDER_GAP_S:
             return
 
-        self.send(side, ask, edge, fair, price, seconds_left, source, t_recv_ns)
+        self.send(side, ask, edge, fair, roll, seconds_left, source, t_recv_ns)
 
     def send(self, side, ask, edge, fair, price, seconds_left, source, t_recv_ns) -> None:
         self.last_order_t = time.monotonic()
@@ -113,7 +117,7 @@ class Bot:
             result = "DRY RUN (not sent)"
         # Log after the order so printing never delays it.
         print(f"[ORDER] {datetime.now().strftime('%H:%M:%S.%f')} {self.ticker} BUY {self.count} {side.upper()} "
-              f"@ {ask:.4f} | fair {fair:.3f} edge {edge:+.3f} | est BRTI {price:,.2f} strike {self.strike:,.2f} "
+              f"@ {ask:.4f} | fair {fair:.3f} edge {edge:+.3f} | roll60 {price:,.2f} strike {self.strike:,.2f} "
               f"| {seconds_left:.1f}s left | trigger={source}\n"
               f"        tick->send {(t_send - t_recv_ns) / 1000:,.0f} us | send->response "
               f"{(t_done - t_send) / 1000:,.0f} us | {result}")
@@ -193,8 +197,10 @@ class Bot:
             secs = (self.close_ms - time.time() * 1000) / 1000 if self.close_ms else 0
             ya = round(1 - max(self.no_bids), 4) if self.no_bids else None
             na = round(1 - max(self.yes_bids), 4) if self.yes_bids else None
-            est = st.estimated_brti()
-            print(f"[status] {self.ticker} {secs:5.0f}s left | est BRTI {est or 0:,.2f} vs strike "
+            roll = st.rolling_avg_live()
+            print(f"[status] {self.ticker} {secs:5.0f}s left | roll60 "
+                  f"{roll if roll is not None else float('nan'):,.2f} (kalshi avg {st.brti_avg_60s or 0:,.2f}) "
+                  f"| BRTI {st.estimated_brti() or 0:,.2f} vs strike "
                   f"{self.strike or 0:,.2f} | vol {self.vol:.2f} | fair "
                   f"{self.last_fair if self.last_fair is not None else float('nan'):.3f} | "
                   f"yes ask {ya} no ask {na} | edges Y{self.last_edges[0]:+.3f} N{self.last_edges[1]:+.3f} | "

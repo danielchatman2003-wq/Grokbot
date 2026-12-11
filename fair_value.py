@@ -52,6 +52,39 @@ def settlement_fair_yes(
     return min(max(p, 0.01), 0.99)
 
 
+def rolling_avg_fair_yes(
+    rolling_avg: float,
+    price: float,
+    strike: float,
+    seconds_left: float,
+    vol_per_sqrt_second: float,
+    window_prices: list[float] | None = None,
+) -> float:
+    """P(Yes) centred on the real-time rolling 60s BRTI average.
+
+    Strike = 60s BRTI average at the open; settlement = 60s BRTI average at the close,
+    so fair value compares average to average for the whole market.
+
+    seconds_left >= 60: centre = rolling 60s average, std = vol * sqrt(T - 40)
+        (the final minute's averaging removes a third of its variance).
+    seconds_left < 60: the rolling window is now the settlement window. Centre = the
+        seconds of it already printed plus the rest projected at the live price;
+        std shrinks to vol * m^1.5 / (60 * sqrt(3)) for the m seconds still to come.
+    """
+    if seconds_left >= 60:
+        mean = rolling_avg
+        std = vol_per_sqrt_second * math.sqrt(max(seconds_left - 40, 1))
+    else:
+        known = (window_prices or [])[:60]
+        m = max(60 - len(known), 0)
+        mean = (sum(known) + m * price) / 60
+        std = vol_per_sqrt_second * m ** 1.5 / (60 * math.sqrt(3))
+    if std <= 1e-9:
+        return 0.99 if mean >= strike else 0.01
+    p = 0.5 * (1 + math.erf((mean - strike) / std / math.sqrt(2)))
+    return min(max(p, 0.01), 0.99)
+
+
 def calculate_vol_from_prices(prices: list[float]) -> float:
     """
     prices = list of recent 1-minute closes (newest last)

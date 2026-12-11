@@ -34,6 +34,9 @@ class PriceState:
     brti_avg_ts: float = 0.0
     # 1Hz BRTI values (time_ms, price): settlement uses the average of 60 of these
     brti_1s: deque = field(default_factory=lambda: deque(maxlen=180))
+    # last 59 one-second BRTI values + running sum, for the real-time rolling 60s average
+    roll_vals: deque = field(default_factory=lambda: deque(maxlen=59))
+    roll_sum: float = 0.0
     # 1-minute BRTI closes (newest last), for calculate_vol_from_prices
     minute_closes: deque = field(default_factory=lambda: deque(maxlen=60))
     _cur_minute: int | None = None
@@ -46,6 +49,21 @@ class PriceState:
         self.brti_price = price
         self.brti_ts = time.time()
         self.coinbase_at_brti = self.coinbase_price
+
+    def _record_1s(self, time_ms: int, price: float) -> None:
+        self.brti_1s.append((time_ms, price))
+        self.roll_vals.append(price)
+        self.roll_sum = sum(self.roll_vals)  # 59 floats, once per second: no drift
+
+    def rolling_avg_live(self) -> float | None:
+        """Real-time rolling 60s BRTI average: last 59 one-second values + the live estimate.
+
+        Changes on every Coinbase/BRTI tick. None until 59 seconds of 1Hz data exist.
+        """
+        if len(self.roll_vals) < 59:
+            return None
+        est = self.estimated_brti()
+        return None if est is None else (self.roll_sum + est) / 60
 
     def estimated_brti(self) -> float | None:
         """Best guess of BRTI right now: last BRTI + Coinbase's move since that tick."""
@@ -103,7 +121,7 @@ async def run_kalshi_brti(state: PriceState, on_price: OnPrice = None) -> None:
                             on_price("brti", t_recv)
                     elif t == "cfbenchmarks_value":
                         d = json.loads(body["data"])
-                        state.brti_1s.append((int(d["time"]), float(d["value"])))
+                        state._record_1s(int(d["time"]), float(d["value"]))
                         avg = body.get("avg_60s_data") or {}
                         if avg.get("value") is not None:
                             state.brti_avg_60s = float(avg["value"])
