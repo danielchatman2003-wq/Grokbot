@@ -1,0 +1,6 @@
+# Never commit API keys
+*.pem
+key_id
+.kalshi/
+.env
+__pycache__/
