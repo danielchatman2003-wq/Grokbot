@@ -76,7 +76,7 @@ class MarketMaker(OBIBot):
                  max_disagree: float, center_mode: str, min_edge: float, toxic_usd: float,
                  obi_pull: float, toxic_cooldown: float, fill_cooldown: float, kalshi_toxic: float,
                  fair_tau: float, exit_edge: float, trend_window: float, trend_cents: float,
-                 trend_usd: float):
+                 trend_usd: float, max_lean: float):
         super().__init__(live, 1.0, size, max_inv, band, horizon, 0.0)
         self.size, self.half_spread, self.pull_edge = size, half_spread, pull_edge
         self.max_inv, self.inv_skew, self.stop_s, self.requote_s = max_inv, inv_skew, stop_s, requote_s
@@ -99,6 +99,8 @@ class MarketMaker(OBIBot):
         self.fair_ema_t = 0.0
         self.fair_ema_ticker: str | None = None
         self.fair_tau, self.exit_edge = fair_tau, exit_edge
+        self.max_lean = max_lean
+        self.last_model: float | None = None
         self.trend_window, self.trend_cents, self.trend_usd = trend_window, trend_cents, trend_usd
         self.last_trend = (0.0, 0.0)
         self.side_pull = {"bid": pull_edge, "ask": pull_edge}
@@ -159,16 +161,23 @@ class MarketMaker(OBIBot):
             a = 1 - math.exp(-(now_m - self.fair_ema_t) / self.fair_tau)
             self.fair_ema += a * (raw_fair - self.fair_ema)
         self.fair_ema_t = now_m
-        fair = self.fair_ema
-        self.last_fair = fair
-        if seconds_left < self.stop_s or not (0.03 < fair < 0.97):
-            return None, None, None, fair
+        model = self.fair_ema
+        self.last_model = model
         best_yes_bid = max(self.yes_bids) if self.yes_bids else 0.0
         best_yes_ask = 1 - max(self.no_bids) if self.no_bids else 1.0
         mid = (best_yes_bid + best_yes_ask) / 2
         self.last_mid = mid
-        if abs(fair - mid) > self.max_disagree:  # model vs market too far apart: model probably stale
+        # Anchor to Kalshi's own price; our model only leans it by up to max_lean. Paper run on
+        # KXBTC15M-26DEC111430-30: the raw model sat 2.2c from Kalshi on average, so quotes built
+        # on it were in the wrong place and the disagreement check switched us off most of the time.
+        if abs(model - mid) > self.max_disagree:  # model wildly off: don't lean on it at all
             self.stats["disagree_skips"] += 1
+            lean = 0.0
+        else:
+            lean = max(-self.max_lean, min(self.max_lean, model - mid))
+        fair = mid + lean
+        self.last_fair = fair
+        if seconds_left < self.stop_s or not (0.03 < mid < 0.97):
             return None, None, None, fair
         # Selective top-of-book quoting. Quotes deeper than the best price only fill when the market
         # sweeps through them (paper run: -3 to -4c markouts), so we only quote AT the best price
@@ -539,7 +548,8 @@ class MarketMaker(OBIBot):
             best_bid = max(self.yes_bids) if self.yes_bids else None
             best_ask = round(1 - max(self.no_bids), 4) if self.no_bids else None
             drift, _ = self.signal()
-            print(f"[mm] {self._t()} {self.ticker} | fair {fair:.3f} (OBI drift ${drift:+.2f}) | "
+            model = self.last_model if self.last_model is not None else float("nan")
+            print(f"[mm] {self._t()} {self.ticker} | quote centre {fair:.3f} (model {model:.3f}, OBI drift ${drift:+.2f}) | "
                   f"book {best_bid} / {best_ask} | our {b.price} / {a.price} | trend Kalshi "
                   f"{100 * self.last_trend[0]:+.1f}c BTC ${self.last_trend[1]:+.0f} | inv {self.inv:+g} | "
                   f"mtm {self.cash + self.inv * fair:+.3f} | {self.stats}")
@@ -582,8 +592,10 @@ if __name__ == "__main__":
     ap.add_argument("--stop-s", type=float, default=30, help="stop quoting this many seconds before close")
     ap.add_argument("--requote-s", type=float, default=0.25, help="min seconds between price changes per side")
     ap.add_argument("--group-limit", type=int, default=10, help="live: auto-cancel all after N contracts fill")
-    ap.add_argument("--max-disagree", type=float, default=0.02,
-                    help="don't quote when our fair value and Kalshi's mid differ by more than this, $")
+    ap.add_argument("--max-disagree", type=float, default=0.05,
+                    help="if our model is further than this from Kalshi's mid, ignore the model (no lean), $")
+    ap.add_argument("--max-lean", type=float, default=0.01,
+                    help="quotes are centred on Kalshi's mid; our model may lean them by at most this, $")
     ap.add_argument("--center", choices=("live", "rolling"), default="live",
                     help="fair value centre with >60s left: live price (default) or rolling 60s average")
     ap.add_argument("--min-edge", type=float, default=0.01,
@@ -610,5 +622,6 @@ if __name__ == "__main__":
     mm = MarketMaker(a.live, a.size, a.half_spread, a.pull_edge, a.max_inv, a.inv_skew, a.stop_s,
                      a.requote_s, a.group_limit, a.band, a.horizon, a.max_disagree, a.center,
                      a.min_edge, a.toxic_usd, a.obi_pull, a.toxic_cooldown, a.fill_cooldown, a.kalshi_toxic,
-                     a.fair_tau, a.exit_edge, a.trend_window, a.trend_cents, a.trend_usd)
+                     a.fair_tau, a.exit_edge, a.trend_window, a.trend_cents, a.trend_usd,
+                     a.max_lean)
     asyncio.run(mm.run(a.seconds))
