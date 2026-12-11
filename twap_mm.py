@@ -117,6 +117,11 @@ class TwapMM:
         want = "YES" if g > self.a.band else "NO" if g < -self.a.band else None
         if want is None:
             return None, None, f"inside band ({g:+.2f})"
+        other = "NO" if want == "YES" else "YES"
+        if self.pos[other] > 1e-9:
+            # Live: TWAP crossed K while holding 1 NO @47c, bot bought YES @61c -> held both sides,
+            # which pay exactly $1 together (Kalshi doesn't net them) = a locked loss. Only exit.
+            return None, None, f"holding {other}: exit first"
         if self.pos[want] + self.a.size > self.a.max_pos + 1e-9:
             return None, None, f"max position {want}"
         if time.monotonic() - self.last_entry_fill < self.a.entry_cooldown:
