@@ -10,6 +10,7 @@ from typing import Callable
 
 import websockets
 from sortedcontainers import SortedDict
+from twap import RollingTWAP
 
 COINBASE_WS_URL = "wss://ws-feed.exchange.coinbase.com"
 OBI_BANDS = (10, 25, 50, 100)
@@ -21,6 +22,7 @@ class CoinbaseBook:
         self.asks = SortedDict()
         self.ts = 0.0             # local time of last update
         self.ready = False
+        self.mid_twap = RollingTWAP(60)   # rolling 60s TWAP of the mid, updated on every book change
 
     def best_bid(self) -> float | None:
         return self.bids.peekitem(-1)[0] if self.bids else None
@@ -31,6 +33,13 @@ class CoinbaseBook:
     def mid(self) -> float | None:
         b, a = self.best_bid(), self.best_ask()
         return (b + a) / 2 if b and a else None
+
+    def micro(self) -> float | None:
+        """Size-weighted mid: leans toward the side with less size (the likely next tick)."""
+        if not self.bids or not self.asks:
+            return None
+        (b, bs), (a, az) = self.bids.peekitem(-1), self.asks.peekitem(0)
+        return (b * az + a * bs) / (bs + az) if bs + az > 0 else (b + a) / 2
 
     def obi(self, band: float) -> float | None:
         m = self.mid()
@@ -73,6 +82,9 @@ async def run_coinbase_book(book: CoinbaseBook, on_update: Callable[[int], None]
                     else:
                         continue
                     book.ts = time.time()
+                    mid = book.mid()
+                    if mid is not None:
+                        book.mid_twap.update(mid, book.ts)
                     if on_update and book.ready:
                         on_update(t_recv)
         except Exception as e:
