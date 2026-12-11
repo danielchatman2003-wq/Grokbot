@@ -90,6 +90,7 @@ class MarketMaker(OBIBot):
         self.halted = False
         self.inv = 0.0                     # net YES contracts this market (+ = long YES)
         self.cash = 0.0                    # $ spent (-) / received (+) on fills this market
+        self.pos_avg: float | None = None  # average YES price of the open position
         self.fills: list[dict] = []        # all fills this run
         self.pending_markouts: deque = deque()
         self.stats = {"creates": 0, "amends": 0, "cancels": 0, "pulls": 0, "errors": 0, "disagree_skips": 0}
@@ -286,7 +287,9 @@ class MarketMaker(OBIBot):
             return False
         best_bid = max(self.yes_bids)
         best_ask = 1 - max(self.no_bids)
-        avg = -self.cash / self.inv  # average YES price paid (long) or received (short)
+        if self.pos_avg is None:      # resumed position with no fill history: use cash as best guess
+            self.pos_avg = -self.cash / self.inv if self.cash else (best_bid + best_ask) / 2
+        avg = self.pos_avg            # average YES price paid (long) or received (short)
         if self.inv > 0:
             loss, exit_side, exit_px = avg - best_bid, "ask", best_bid   # sell YES at the bid
         else:
@@ -437,6 +440,7 @@ class MarketMaker(OBIBot):
         if old is not None:
             self.report_market(old)
         self.inv, self.cash, self.halted, self.group_id = 0.0, 0.0, False, None
+        self.pos_avg = None
         self.launch(self.start_market())
 
     async def start_market(self) -> None:
@@ -467,8 +471,18 @@ class MarketMaker(OBIBot):
         """side = our resting side that got hit: 'bid' (we bought YES) or 'ask' (we sold YES)."""
         fair = self.last_fair if self.last_fair is not None else float("nan")
         sign = 1 if side == "bid" else -1
+        old_inv = self.inv
         self.inv = round(self.inv + sign * count, 2)   # avoid 4.9999 < 5 float drift
         self.cash -= sign * count * price
+        # Average price of the position still open. Paper run: the stop-loss used total cash / inv,
+        # which still held the loss of an already-closed trade, and stopped out a fresh NO at once.
+        if abs(self.inv) < 1e-9:
+            self.pos_avg = None
+        elif old_inv == 0 or (old_inv > 0) != (self.inv > 0):
+            self.pos_avg = price                      # new position, or flipped through zero
+        elif abs(self.inv) > abs(old_inv):            # adding to it
+            self.pos_avg = (self.pos_avg * abs(old_inv) + price * count) / abs(self.inv)
+        # reducing: average of what's left doesn't change
         # 2. step back from this side after a fill: fills in a burst mean we're being swept
         self.block_until[side] = max(self.block_until[side], time.monotonic() + self.fill_cooldown)
         mid = self.last_mid if self.last_mid is not None else float("nan")
@@ -681,7 +695,7 @@ if __name__ == "__main__":
                     help="quotes are centred on Kalshi's mid; our model may lean them by at most this, $")
     ap.add_argument("--center", choices=("live", "rolling"), default="live",
                     help="fair value centre with >60s left: live price (default) or rolling 60s average")
-    ap.add_argument("--min-edge", type=float, default=0.01,
+    ap.add_argument("--min-edge", type=float, default=0.004,
                     help="only quote at/just inside the best price when it has this edge vs fair, $")
     ap.add_argument("--toxic-usd", type=float, default=10.0,
                     help="pull the side Coinbase is moving against if it moves this many $ in 1s")
