@@ -79,6 +79,7 @@ class TwapMM:
         self.errors = 0
         self.halted = False
         self.want: str | None = None
+        self.last_entry_fill = -1e9
         self.markets: list[dict] = []
         self.proceeds = {"YES": 0.0, "NO": 0.0}  # $ received from exits in this market
         self.stats = {"creates": 0, "amends": 0, "cancels": 0, "fills": 0, "exits": 0, "stale_pulls": 0}
@@ -108,6 +109,9 @@ class TwapMM:
             return None, None, f"inside band ({g:+.2f})"
         if self.pos[want] + self.a.size > self.a.max_pos + 1e-9:
             return None, None, f"max position {want}"
+        if time.monotonic() - self.last_entry_fill < self.a.entry_cooldown:
+            # dry run bought 3 NO in 9s chasing one fast move: space the entries out
+            return None, None, "cooldown after fill"
         if want == "YES":
             px = max(self.yes_bids)                  # join the best YES bid
             pay = px
@@ -273,6 +277,7 @@ class TwapMM:
             self.cost[want] += price * count
             self.spent += price * count
             self.stats["fills"] += 1
+            self.last_entry_fill = time.monotonic()
             pnl = ""
         else:
             avg = self.cost[want] / self.pos[want] if self.pos[want] > 0 else price
@@ -435,6 +440,8 @@ class TwapMM:
         warned = False
         while True:
             await asyncio.sleep(0.5)
+            if self.cb.ts == 0:          # no Coinbase update yet: nothing to be stale about
+                continue
             stale = time.time() - self.cb.ts > self.a.stale_s
             if stale and not warned:
                 print(f"[twap] {now_s()} Coinbase feed stale ({time.time() - self.cb.ts:.1f}s) - pulling order")
@@ -512,6 +519,7 @@ def main() -> None:
     ap.add_argument("--stale-s", type=float, default=3.0, help="pull if Coinbase hasn't updated for N seconds")
     ap.add_argument("--twap-warmup", type=float, default=60.0, help="seconds of Coinbase data before trading")
     ap.add_argument("--requote-s", type=float, default=0.5, help="min seconds between order actions")
+    ap.add_argument("--entry-cooldown", type=float, default=10.0, help="seconds after an entry fill before the next entry")
     ap.add_argument("--max-errors", type=int, default=5, help="halt after this many order errors")
     ap.add_argument("--status-s", type=float, default=15.0)
     ap.add_argument("--seconds", type=float, default=0, help="stop after N seconds (0 = run until stopped)")
