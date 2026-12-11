@@ -139,6 +139,13 @@ class MarketMaker(OBIBot):
         """(bid price, ask price, centre, fair) or Nones when we shouldn't quote that side."""
         if not self.book_ok or self.state.age("brti") > MAX_FEED_AGE_S:
             return None, None, None, float("nan")
+        # Track Kalshi mid and the trend on every update, quoting or not, so the trend filter
+        # has history the moment quoting resumes (and the status line shows it).
+        if self.yes_bids and self.no_bids:
+            m_now = (max(self.yes_bids) + 1 - max(self.no_bids)) / 2
+            if not self.mid_hist or self.mid_hist[-1][1] != m_now:
+                self.mid_hist.append((time.monotonic(), m_now))
+            self.last_trend = (self.kalshi_mid_move(self.trend_window), self.btc_gap_move(self.trend_window))
         res = self.model_fair()
         if res is None:
             return None, None, None, float("nan")
@@ -160,8 +167,6 @@ class MarketMaker(OBIBot):
         best_yes_ask = 1 - max(self.no_bids) if self.no_bids else 1.0
         mid = (best_yes_bid + best_yes_ask) / 2
         self.last_mid = mid
-        if not self.mid_hist or self.mid_hist[-1][1] != mid:
-            self.mid_hist.append((time.monotonic(), mid))
         if abs(fair - mid) > self.max_disagree:  # model vs market too far apart: model probably stale
             self.stats["disagree_skips"] += 1
             return None, None, None, fair
@@ -205,9 +210,7 @@ class MarketMaker(OBIBot):
         # Trend filter: only provide liquidity on the side the market is moving TOWARD.
         # Slow grinds slip past the fast toxic pulls (paper run: bought YES at 42c, it slid to 28c
         # over minutes). The exit side stays allowed so a wrong-way position can still be closed.
-        k_trend = self.kalshi_mid_move(self.trend_window)
-        b_trend = self.btc_gap_move(self.trend_window)
-        self.last_trend = (k_trend, b_trend)
+        k_trend, b_trend = self.last_trend
         falling = k_trend <= -self.trend_cents or b_trend <= -self.trend_usd
         rising = k_trend >= self.trend_cents or b_trend >= self.trend_usd
         if falling and not self.inv <= -1:
