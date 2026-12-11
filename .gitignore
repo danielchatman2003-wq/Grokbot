@@ -4,3 +4,4 @@ key_id
 .kalshi/
 .env
 __pycache__/
+analysis/output/
