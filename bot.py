@@ -109,8 +109,10 @@ class Bot:
         """Final-minute favourite: as the 60s settlement window opens, if BTC is at least
         `closer_dist` from K, buy the side that's ahead at up to `closer_max_price`, once per market.
 
-        Backtest (288 markets, entering at exactly 60s left, |gap| >= $25, price <= 97c):
-        36 trades, 100% won, +6.0c avg. Entering earlier (60-180s) lost money.
+        NOT PROVEN - opt-in only. The rule was found on 288 markets (Dec 8-11 2026: 36 trades,
+        100% won, +6.0c avg), but on the 1,056 OLDER markets it never saw it lost money
+        (82 trades, 87.8% won, -2.3c avg). Treat the 3-day result as luck until more data says
+        otherwise. Entering earlier (60-180s left) lost money in both samples.
         """
         if self.ticker in self.closer_done or not self.yes_bids or not self.no_bids:
             return False

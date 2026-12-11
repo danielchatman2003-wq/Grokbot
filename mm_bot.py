@@ -69,7 +69,7 @@ class MarketMaker(OBIBot):
     def __init__(self, live: bool, size: int, half_spread: float, pull_edge: float, max_inv: int,
                  inv_skew: float, stop_s: float, requote_s: float, group_limit: int, band: int, horizon: int,
                  max_disagree: float, center_mode: str, min_edge: float, toxic_usd: float,
-                 obi_pull: float, toxic_cooldown: float):
+                 obi_pull: float, toxic_cooldown: float, fill_cooldown: float, kalshi_toxic: float):
         super().__init__(live, 1.0, size, max_inv, band, horizon, 0.0)
         self.size, self.half_spread, self.pull_edge = size, half_spread, pull_edge
         self.max_inv, self.inv_skew, self.stop_s, self.requote_s = max_inv, inv_skew, stop_s, requote_s
@@ -87,6 +87,8 @@ class MarketMaker(OBIBot):
         self.max_disagree = max_disagree
         self.min_edge, self.toxic_usd, self.obi_pull, self.toxic_cooldown = min_edge, toxic_usd, obi_pull, toxic_cooldown
         self.cb_hist: deque = deque(maxlen=400)
+        self.mid_hist: deque = deque(maxlen=400)
+        self.fill_cooldown, self.kalshi_toxic = fill_cooldown, kalshi_toxic
         self.block_until = {"bid": 0.0, "ask": 0.0}
         self.center_mode = center_mode
         self.last_mid: float | None = None
@@ -134,6 +136,8 @@ class MarketMaker(OBIBot):
         best_yes_ask = 1 - max(self.no_bids) if self.no_bids else 1.0
         mid = (best_yes_bid + best_yes_ask) / 2
         self.last_mid = mid
+        if not self.mid_hist or self.mid_hist[-1][1] != mid:
+            self.mid_hist.append((time.monotonic(), mid))
         if abs(fair - mid) > self.max_disagree:  # model vs market too far apart: model probably stale
             self.stats["disagree_skips"] += 1
             return None, None, None, fair
@@ -155,10 +159,13 @@ class MarketMaker(OBIBot):
         # Toxic flow: Coinbase moving fast, or the Coinbase book leaning hard, against a side -> step away
         mv = self.cb_move_1s()
         now = time.monotonic()
-        if mv <= -self.toxic_usd or (self.obi is not None and self.obi <= -self.obi_pull):
-            self.block_until["bid"] = now + self.toxic_cooldown
-        if mv >= self.toxic_usd or (self.obi is not None and self.obi >= self.obi_pull):
-            self.block_until["ask"] = now + self.toxic_cooldown
+        kmv = self.kalshi_mid_move()  # Kalshi itself repricing: other traders know something
+        if mv <= -self.toxic_usd or kmv <= -self.kalshi_toxic or \
+                (self.obi is not None and self.obi <= -self.obi_pull):
+            self.block_until["bid"] = max(self.block_until["bid"], now + self.toxic_cooldown)
+        if mv >= self.toxic_usd or kmv >= self.kalshi_toxic or \
+                (self.obi is not None and self.obi >= self.obi_pull):
+            self.block_until["ask"] = max(self.block_until["ask"], now + self.toxic_cooldown)
         if now < self.block_until["bid"]:
             bid = None
         if now < self.block_until["ask"]:
@@ -167,11 +174,27 @@ class MarketMaker(OBIBot):
             bid = -1.0  # sentinel: no quote (checked below)
         if ask is None:
             ask = 2.0
-        if self.inv >= self.max_inv or not (0 < bid < 1):
+        if self.quote_size("bid") < 1 or not (0 < bid < 1):
             bid = None
-        if self.inv <= -self.max_inv or not (0 < ask < 1):
+        if self.quote_size("ask") < 1 or not (0 < ask < 1):
             ask = None
         return bid, ask, center, fair
+
+    def quote_size(self, side: str) -> int:
+        """Never quote more than the room left under max inventory."""
+        room = self.max_inv - self.inv if side == "bid" else self.max_inv + self.inv
+        return max(0, min(self.size, int(math.floor(room + 1e-6))))
+
+    def kalshi_mid_move(self) -> float:
+        """Kalshi mid change over the last ~2 seconds."""
+        h = self.mid_hist
+        if len(h) < 2:
+            return 0.0
+        now_t, now_m = h[-1]
+        for t, mid in reversed(h):
+            if now_t - t >= 2.0:
+                return now_m - mid
+        return now_m - h[0][1]
 
     def cb_move_1s(self) -> float:
         """Coinbase price change over roughly the last second."""
@@ -220,11 +243,11 @@ class MarketMaker(OBIBot):
         try:
             if not self.live:
                 self.paper_seq += 1
-                q.order_id, q.price, q.count = f"paper-{self.paper_seq}", price, self.size
+                q.order_id, q.price, q.count = f"paper-{self.paper_seq}", price, self.quote_size(side)
                 q.queue_ahead = self.size_at(side, price)
             else:
                 t0 = time.perf_counter_ns()
-                r = await self.api.create(self.ticker, side, price, self.size, self.exchange_index,
+                r = await self.api.create(self.ticker, side, price, self.quote_size(side), self.exchange_index,
                                           order_group_id=self.group_id)
                 rt = (time.perf_counter_ns() - t0) / 1000
                 if r.get("order_id") and float(r.get("remaining_count") or 0) > 0:
@@ -307,8 +330,10 @@ class MarketMaker(OBIBot):
         """side = our resting side that got hit: 'bid' (we bought YES) or 'ask' (we sold YES)."""
         fair = self.last_fair if self.last_fair is not None else float("nan")
         sign = 1 if side == "bid" else -1
-        self.inv += sign * count
+        self.inv = round(self.inv + sign * count, 2)   # avoid 4.9999 < 5 float drift
         self.cash -= sign * count * price
+        # 2. step back from this side after a fill: fills in a burst mean we're being swept
+        self.block_until[side] = max(self.block_until[side], time.monotonic() + self.fill_cooldown)
         mid = self.last_mid if self.last_mid is not None else float("nan")
         f = {"t": time.time(), "ticker": self.ticker, "side": side, "price": price, "count": count,
              "fair": fair, "mid": mid, "edge": sign * (fair - price), "edge_mid": sign * (mid - price),
@@ -477,11 +502,11 @@ if __name__ == "__main__":
     ap.add_argument("--half-spread", type=float, default=0.02, help="(unused: quotes now sit at the best price)")
     ap.add_argument("--pull-edge", type=float, default=0.005, help="cancel if a quote's edge drops below this, $")
     ap.add_argument("--max-inv", type=int, default=5, help="max net contracts either way per market")
-    ap.add_argument("--inv-skew", type=float, default=0.005, help="shift quotes $ per contract of inventory")
+    ap.add_argument("--inv-skew", type=float, default=0.01, help="shift quotes $ per contract of inventory")
     ap.add_argument("--stop-s", type=float, default=30, help="stop quoting this many seconds before close")
     ap.add_argument("--requote-s", type=float, default=0.25, help="min seconds between price changes per side")
     ap.add_argument("--group-limit", type=int, default=10, help="live: auto-cancel all after N contracts fill")
-    ap.add_argument("--max-disagree", type=float, default=0.05,
+    ap.add_argument("--max-disagree", type=float, default=0.02,
                     help="don't quote when our fair value and Kalshi's mid differ by more than this, $")
     ap.add_argument("--center", choices=("live", "rolling"), default="live",
                     help="fair value centre with >60s left: live price (default) or rolling 60s average")
@@ -491,11 +516,14 @@ if __name__ == "__main__":
                     help="pull the side Coinbase is moving against if it moves this many $ in 1s")
     ap.add_argument("--obi-pull", type=float, default=0.5, help="pull the side Coinbase OBI leans against")
     ap.add_argument("--toxic-cooldown", type=float, default=2.0, help="seconds to stay off after a toxic signal")
+    ap.add_argument("--fill-cooldown", type=float, default=3.0, help="seconds off a side after it gets filled")
+    ap.add_argument("--kalshi-toxic", type=float, default=0.015,
+                    help="pull the side Kalshi's mid is moving against if it moves this much in 2s, $")
     ap.add_argument("--band", type=int, default=25)
     ap.add_argument("--horizon", type=int, default=5)
     ap.add_argument("--seconds", type=float, default=None)
     a = ap.parse_args()
     mm = MarketMaker(a.live, a.size, a.half_spread, a.pull_edge, a.max_inv, a.inv_skew, a.stop_s,
                      a.requote_s, a.group_limit, a.band, a.horizon, a.max_disagree, a.center,
-                     a.min_edge, a.toxic_usd, a.obi_pull, a.toxic_cooldown)
+                     a.min_edge, a.toxic_usd, a.obi_pull, a.toxic_cooldown, a.fill_cooldown, a.kalshi_toxic)
     asyncio.run(mm.run(a.seconds))
