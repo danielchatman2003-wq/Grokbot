@@ -226,6 +226,12 @@ class TwapMM:
         st = r.get("_http_status")
         oid = r.get("order_id") or (r.get("order") or {}).get("order_id")
         if st not in (200, 201) or not oid:
+            if "post only cross" in json.dumps(r):
+                # the book moved before our order landed; post-only refused to take. Not a fault:
+                # retry on the next update (live: counting these as errors halted the bot)
+                self.stats["post_only_rejects"] = self.stats.get("post_only_rejects", 0) + 1
+                print(f"[twap] {now_s()} post-only reject {self.describe(slot, want, px, count)} (book moved); retrying")
+                return
             self.note_error(f"create {self.describe(slot, want, px, count)} http {st}: {json.dumps(r)[:300]}")
             return
         self.stats["creates"] += 1
