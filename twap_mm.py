@@ -96,6 +96,7 @@ class TwapMM:
         self.last_entry_fill = -1e9
         self.realized = 0.0      # $ realised on round trips over the whole run
         self.stopping = False
+        self.stop_since: dict[str, float] = {}   # side -> when its stop-loss triggered (maker stop mode)
         self.stop_block_until = 0.0
         self.stop_order_ids: set[str] = set()   # our stop IOCs: their fills are booked from the response
         self.prior_cost = 0.0    # cost of positions left to settle in earlier markets (still at risk)
@@ -126,8 +127,8 @@ class TwapMM:
         want = "YES" if g > self.a.band else "NO" if g < -self.a.band else None
         if want is None:
             return None, None, f"inside band ({g:+.2f})"
-        if time.monotonic() < self.stop_block_until:
-            return None, None, "cooldown after stop-loss"
+        if self.stop_since or time.monotonic() < self.stop_block_until:
+            return None, None, "stop-loss active / cooldown"
         other = "NO" if want == "YES" else "YES"
         if self.pos[other] > 1e-9:
             # Live: TWAP crossed K while holding 1 NO @47c, bot bought YES @61c -> held both sides,
@@ -165,7 +166,10 @@ class TwapMM:
         avg = self.cost[w] / self.pos[w]
         best_bid_w = max(self.yes_bids) if w == "YES" else max(self.no_bids)
         best_ask_w = 1 - max(self.no_bids) if w == "YES" else 1 - max(self.yes_bids)
-        sell = max(grid_up(avg + tick(avg)), round(best_ask_w, 4))
+        if w in self.stop_since:
+            sell = round(best_ask_w, 4)      # STOP mode: front of the sellers, follow it down (maker)
+        else:
+            sell = max(grid_up(avg + tick(avg)), round(best_ask_w, 4))
         if sell <= best_bid_w + 1e-9:            # would cross (post-only rejects): rest one tick above
             sell = round(best_bid_w + tick(best_bid_w), 4)
         sell = grid_up(sell)
@@ -182,62 +186,66 @@ class TwapMM:
     # ---------------- stop-loss ----------------
     def check_stop(self) -> bool:
         """If what we hold is down `stop_loss` per contract at the price we could sell at right now
-        (best bid of that side), sell it all immediately with an IOC (taker, pays the fee).
-        Live run: a position went -31c and another -12c on paper with nothing to cut them."""
-        if self.stopping or self.a.stop_loss <= 0 or not self.book_ok or not self.yes_bids or not self.no_bids:
+        (best bid of that side), switch that side's exit to STOP mode: a maker (post-only, no fee)
+        sell that joins the best ask and follows it down, instead of waiting for entry + 1c.
+        Live run: positions went -31c and -12c on paper with nothing to cut them.
+        Optional: --stop-taker-after N crosses as a taker (pays the fee) if still unfilled after N s."""
+        if not self.book_ok or not self.yes_bids or not self.no_bids:
             return False
         for w in ("YES", "NO"):
             n = self.pos[w]
             if n < 1 - 1e-9:
+                self.stop_since.pop(w, None)
+                continue
+            if w in self.stop_since:
+                wait = self.a.stop_taker_after
+                if wait > 0 and not self.stopping and time.monotonic() - self.stop_since[w] >= wait:
+                    bid = max(self.yes_bids) if w == "YES" else max(self.no_bids)
+                    self.stopping = True
+                    print(f"[twap] {now_s()} !!! STOP {w}: maker sell unfilled after {wait:g}s -> taker")
+                    asyncio.get_running_loop().create_task(self.do_taker_stop(w, bid, float(int(n))))
+                    return True
                 continue
             avg = self.cost[w] / n
-            bid = max(self.yes_bids) if w == "YES" else max(self.no_bids)   # where we can sell now
+            bid = max(self.yes_bids) if w == "YES" else max(self.no_bids)   # where we could sell now
             loss = avg - bid
-            if loss >= self.a.stop_loss - 1e-9:
-                self.stopping = True
+            if loss >= self.a.stop_loss - 1e-9 and self.a.stop_loss > 0:
+                self.stop_since[w] = time.monotonic()
                 self.stats["stops"] = self.stats.get("stops", 0) + 1
                 self.stop_block_until = time.monotonic() + self.a.stop_cooldown
-                print(f"[twap] {now_s()} !!! STOP-LOSS {n:g} {w}: avg {avg:.3f}, can sell at {bid:.3f} "
-                      f"(-{100 * loss:.1f}c/contract) -> selling now (taker)")
-                asyncio.get_running_loop().create_task(self.do_stop(w, bid, float(int(n))))
-                return True
+                print(f"[twap] {now_s()} !!! STOP-LOSS {n:g} {w}: avg {avg:.3f}, bid {bid:.3f} "
+                      f"(-{100 * loss:.1f}c/contract) -> maker sell at the best ask, following it down")
         return False
 
-    async def do_stop(self, w: str, bid: float, count: float) -> None:
+    async def do_taker_stop(self, w: str, bid: float, count: float) -> None:
+        """Optional fallback only (--stop-taker-after): sell now with an IOC, paying the taker fee."""
         try:
-            for slot in ("entry", "exit"):          # pull our resting orders first
+            for slot in ("entry", "exit"):
                 if self.orders[slot]:
-                    await self.cancel(slot, "stop-loss")
-            # sell YES = ask on the YES book at the YES bid; sell NO = bid on the YES book at 1 - NO bid
+                    await self.cancel(slot, "taker stop")
             side = "ask" if w == "YES" else "bid"
             yes_px = bid if w == "YES" else round(1 - bid, 4)
-            # allow 2 ticks of slippage so the stop actually executes in a fast market
             slip = 2 * tick(bid)
             yes_px = round(yes_px - slip, 4) if side == "ask" else round(yes_px + slip, 4)
             yes_px = min(max(yes_px, 0.001), 0.999)
             if not self.live:
                 filled, px, fee_paid = count, bid, fee_dollars(bid, count)
             else:
-                t0 = time.perf_counter_ns()
                 r = await self.api.ioc(self.ticker, side, yes_px, count, self.xi)
-                us = (time.perf_counter_ns() - t0) // 1000
                 oid = r.get("order_id") or (r.get("order") or {}).get("order_id")
                 if oid:
                     self.stop_order_ids.add(oid)
                 filled = float(r.get("fill_count") or 0)
                 avg_yes = float(r.get("average_fill_price") or yes_px)
                 px = avg_yes if w == "YES" else round(1 - avg_yes, 4)
-                fee_paid = float(r.get("average_fee_paid") or 0) * filled or fee_dollars(px, filled)
-                print(f"[twap] {now_s()} stop IOC http {r.get('_http_status')} | filled {filled:g}/{count:g} "
-                      f"| {us:,}us" + ("" if filled else f" | {json.dumps(r)[:250]}"))
+                fee_paid = float(r.get("average_fee_paid") or 0) * filled
+                print(f"[twap] {now_s()} taker stop http {r.get('_http_status')} | filled {filled:g}/{count:g}"
+                      + ("" if filled else f" | {json.dumps(r)[:250]}"))
             if filled > 0:
-                self.book_fill("exit", w, px, filled, "STOP-LOSS taker")
+                self.book_fill("exit", w, px, filled, "STOP taker")
                 self.realized -= fee_paid
-                print(f"[twap] {now_s()} stop fee {100 * fee_paid:.2f}c | realised now {100 * self.realized:+.1f}c")
-            if filled < count - 1e-9:
-                print(f"[twap] {now_s()} stop only filled {filled:g}/{count:g}; will re-check on the next update")
         except Exception as e:
-            self.note_error(f"stop-loss exception {e!r}")
+            self.note_error(f"taker stop exception {e!r}")
         finally:
             self.stopping = False
 
@@ -397,6 +405,8 @@ class TwapMM:
         g = self.gap()
         mid = (max(self.yes_bids) + 1 - max(self.no_bids)) / 2 if self.yes_bids and self.no_bids else float("nan")
         verb = "BOUGHT" if slot == "entry" else "SOLD"
+        if slot == "exit" and want in self.stop_since and source == "live":
+            source = "live STOP maker"
         print(f"[twap] {now_s()} *** FILL ({source}) {verb} {count:g} {want} @ {price:.3f}{pnl} | TWAP-K "
               f"{'n/a' if g is None else f'{g:+.2f}'} | YES mid {mid:.3f} | {self.close_ts - time.time():.0f}s left "
               f"| holding YES {self.pos['YES']:g} NO {self.pos['NO']:g} | realised {100 * self.realized:+.1f}c "
@@ -477,6 +487,7 @@ class TwapMM:
         self.xi = int(m.get("exchange_index") or 2)
         self.pos, self.cost, self.group_id, self.want = {"YES": 0.0, "NO": 0.0}, {"YES": 0.0, "NO": 0.0}, None, None
         self.proceeds = {"YES": 0.0, "NO": 0.0}
+        self.stop_since = {}
         if self.live:
             try:
                 held, exposure = await asyncio.to_thread(self.rest.market_position_detail, self.ticker)
@@ -637,9 +648,11 @@ def main() -> None:
     ap.add_argument("--twap-warmup", type=float, default=60.0, help="seconds of Coinbase data before trading")
     ap.add_argument("--requote-s", type=float, default=0.5, help="min seconds between order actions")
     ap.add_argument("--stop-loss", type=float, default=0.05,
-                    help="sell everything with an IOC (taker) once a position is down this much per contract "
-                         "at the best bid of its side, $ (0 = off)")
+                    help="once a position is down this much per contract at its best bid, sell it as a maker at "
+                         "the best ask, following the ask down, $ (0 = off)")
     ap.add_argument("--stop-cooldown", type=float, default=15.0, help="seconds with no new entries after a stop")
+    ap.add_argument("--stop-taker-after", type=float, default=0.0,
+                    help="if a maker stop sell is still unfilled after N seconds, cross as a taker (0 = never)")
     ap.add_argument("--group-limit", type=int, default=40,
                     help="Kalshi order-group cap: total contracts filled (buys + sells) per market")
     ap.add_argument("--entry-cooldown", type=float, default=10.0, help="seconds after an entry fill before the next entry")
