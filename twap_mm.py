@@ -660,7 +660,7 @@ def main() -> None:
     ap.add_argument("--stale-s", type=float, default=3.0, help="pull if Coinbase hasn't updated for N seconds")
     ap.add_argument("--twap-warmup", type=float, default=60.0, help="seconds of Coinbase data before trading")
     ap.add_argument("--requote-s", type=float, default=0.5, help="min seconds between order actions")
-    ap.add_argument("--stop-loss", type=float, default=0.05,
+    ap.add_argument("--stop-loss", type=float, default=0.10,
                     help="once a position is down this much per contract at its best bid, sell it as a maker at "
                          "the best ask, following the ask down, $ (0 = off)")
     ap.add_argument("--stop-cooldown", type=float, default=15.0, help="seconds with no new entries after a stop")
