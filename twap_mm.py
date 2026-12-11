@@ -80,6 +80,8 @@ class TwapMM:
         self.halted = False
         self.want: str | None = None
         self.last_entry_fill = -1e9
+        self.realized = 0.0      # $ realised on round trips over the whole run
+        self.prior_cost = 0.0    # cost of positions left to settle in earlier markets (still at risk)
         self.markets: list[dict] = []
         self.proceeds = {"YES": 0.0, "NO": 0.0}  # $ received from exits in this market
         self.stats = {"creates": 0, "amends": 0, "cancels": 0, "fills": 0, "exits": 0, "stale_pulls": 0}
@@ -122,8 +124,8 @@ class TwapMM:
             yes_book_price, side = round(1 - nb, 4), "ask"
         if not (self.a.min_px <= pay <= self.a.max_px):
             return None, None, f"{want} price {pay:.3f} outside [{self.a.min_px}, {self.a.max_px}]"
-        if self.spent + pay * self.a.size > self.a.max_spend + 1e-9:
-            return None, None, "max spend reached"
+        if self.at_risk() + pay * self.a.size > self.a.max_spend + 1e-9:
+            return None, None, "max at-risk reached"
         return want, yes_book_price, "ok"
 
     def exit_target(self) -> tuple[str | None, float | None, float]:
@@ -146,6 +148,11 @@ class TwapMM:
         # selling YES = ask on the YES book at `sell`; selling NO at `sell` = bid on the YES book at 1-sell
         yes_px = sell if w == "YES" else round(1 - sell, 4)
         return w, yes_px, float(int(self.pos[w]))
+
+    def at_risk(self) -> float:
+        """$ that could still be lost: cost of contracts held + realised losses so far. Round trips
+        that made money don't use up the budget (a cap on gross buying stopped after ~10 trips)."""
+        return self.cost["YES"] + self.cost["NO"] + max(0.0, -self.realized) + self.prior_cost
 
     # ---------------- order management (called on every Coinbase / Kalshi update) ----------------
     def on_update(self) -> None:
@@ -285,6 +292,7 @@ class TwapMM:
             self.pos[want] -= count
             self.cost[want] -= avg * count
             self.proceeds[want] += price * count
+            self.realized += (price - avg) * count
             self.stats["exits"] += 1
             pnl = f" | round trip {100 * (price - avg) * count:+.1f}c"
         g = self.gap()
@@ -292,7 +300,8 @@ class TwapMM:
         verb = "BOUGHT" if slot == "entry" else "SOLD"
         print(f"[twap] {now_s()} *** FILL ({source}) {verb} {count:g} {want} @ {price:.3f}{pnl} | TWAP-K "
               f"{'n/a' if g is None else f'{g:+.2f}'} | YES mid {mid:.3f} | {self.close_ts - time.time():.0f}s left "
-              f"| holding YES {self.pos['YES']:g} NO {self.pos['NO']:g} | run spend ${self.spent:.2f}")
+              f"| holding YES {self.pos['YES']:g} NO {self.pos['NO']:g} | realised {100 * self.realized:+.1f}c "
+              f"| at risk ${self.at_risk():.2f}")
         os.makedirs(OUT, exist_ok=True)
         new = not os.path.exists(FILLS_CSV)
         with open(FILLS_CSV, "a", newline="") as f:
@@ -359,6 +368,7 @@ class TwapMM:
             self.markets.append({"ticker": self.ticker, "K": self.K, "pos": dict(self.pos),
                                  "cost": dict(self.cost), "proceeds": dict(self.proceeds)})
             self.report(self.markets[-1])
+            self.prior_cost += self.cost["YES"] + self.cost["NO"]   # left to settle: still at risk
         self.book_ok = False
         self.yes_bids, self.no_bids = {}, {}
         self.ticker, self.K = m["ticker"], float(m["floor_strike"])
@@ -377,7 +387,9 @@ class TwapMM:
                 self.pos["YES"] = held
             elif held < 0:
                 self.pos["NO"] = -held
-            g = await self.api.create_order_group(int(self.a.max_pos), self.xi)
+            # Kalshi's order-group limit counts every contract FILLED in the group (sells too), not the
+            # position: a cap of 3 rejected all orders after 2 round trips. It's a runaway backstop.
+            g = await self.api.create_order_group(int(self.a.group_limit), self.xi)
             self.group_id = g.get("order_group_id")
             if not self.group_id:
                 print(f"[twap] order group create failed: {json.dumps(g)[:200]} (continuing; per-order caps still apply)")
@@ -465,7 +477,8 @@ class TwapMM:
             print(f"[twap] {now_s()} {self.ticker} {self.close_ts - time.time():4.0f}s | CB mid "
                   f"{(self.cb.mid() or 0) - self.K:+7.2f} TWAP {'n/a' if g is None else f'{g:+7.2f}'} vs K "
                   f"[{self.cb.mid_twap.coverage():.0f}s] | want {self.want or '-'} | resting {rest} | {book} | "
-                  f"pos YES {self.pos['YES']:g} NO {self.pos['NO']:g} | spent ${self.spent:.2f} | {self.stats}")
+                  f"pos YES {self.pos['YES']:g} NO {self.pos['NO']:g} | realised {100 * self.realized:+.1f}c | "
+                  f"at risk ${self.at_risk():.2f} | {self.stats}")
 
     def report(self, mk: dict) -> None:
         pr = mk.get("proceeds", {"YES": 0.0, "NO": 0.0})
@@ -486,7 +499,7 @@ class TwapMM:
                  asyncio.create_task(self.run_market()), asyncio.create_task(self.run_kalshi()),
                  asyncio.create_task(self.watchdog()), asyncio.create_task(self.status())]
         print(f"[twap] started {'LIVE' if self.live else 'DRY RUN'} | band ${self.a.band} | size {self.a.size} | "
-              f"max pos {self.a.max_pos}/market | max spend ${self.a.max_spend} | price {self.a.min_px}-{self.a.max_px}")
+              f"max pos {self.a.max_pos}/market | max at risk ${self.a.max_spend} | fills/market {self.a.group_limit} | price {self.a.min_px}-{self.a.max_px}")
         try:
             if self.a.seconds:
                 await asyncio.wait_for(stop.wait(), self.a.seconds)
@@ -512,13 +525,16 @@ def main() -> None:
     ap.add_argument("--band", type=float, default=0.0, help="$ the TWAP must be beyond K before picking a side")
     ap.add_argument("--size", type=int, default=1, help="contracts per order")
     ap.add_argument("--max-pos", type=float, default=3, help="max contracts held per side per market")
-    ap.add_argument("--max-spend", type=float, default=5.0, help="max $ spent on fills over the whole run")
+    ap.add_argument("--max-spend", type=float, default=5.0,
+                    help="max $ at risk: cost of contracts held (incl. earlier markets) + realised losses")
     ap.add_argument("--min-px", type=float, default=0.05, help="don't buy a side cheaper than this")
     ap.add_argument("--max-px", type=float, default=0.95, help="don't buy a side dearer than this")
     ap.add_argument("--stop-s", type=float, default=15.0, help="no orders in the last N seconds of a market")
     ap.add_argument("--stale-s", type=float, default=3.0, help="pull if Coinbase hasn't updated for N seconds")
     ap.add_argument("--twap-warmup", type=float, default=60.0, help="seconds of Coinbase data before trading")
     ap.add_argument("--requote-s", type=float, default=0.5, help="min seconds between order actions")
+    ap.add_argument("--group-limit", type=int, default=40,
+                    help="Kalshi order-group cap: total contracts filled (buys + sells) per market")
     ap.add_argument("--entry-cooldown", type=float, default=10.0, help="seconds after an entry fill before the next entry")
     ap.add_argument("--max-errors", type=int, default=5, help="halt after this many order errors")
     ap.add_argument("--status-s", type=float, default=15.0)
