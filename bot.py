@@ -41,6 +41,7 @@ class Bot:
         self.ticker: str | None = None
         self.strike: float | None = None
         self.close_ms: int = 0
+        self.exchange_index: int = -1  # Kalshi shard the market lives on (-1 = auto-route)
         self.momentum: StrikeMomentum | None = None  # distance-to-strike momentum, per market
         # order book: price -> size. Kalshi books are bids only; asks come from the other side.
         self.yes_bids: dict[float, float] = {}
@@ -73,6 +74,11 @@ class Bot:
         roll = st.rolling_avg_live()
         if price is None or roll is None or not self.yes_bids or not self.no_bids:
             return
+        drift, active = self.signal()
+        if not active:
+            return
+        price += drift
+        roll += drift
         now_ms = time.time() * 1000
         seconds_left = (self.close_ms - now_ms) / 1000
         if seconds_left < MIN_SECONDS_LEFT:
@@ -103,13 +109,21 @@ class Bot:
 
         self.send(side, ask, edge, fair, roll, seconds_left, source, t_recv_ns)
 
+    def extra_tasks(self) -> list:
+        """Hook for strategies: more coroutines to run alongside the feeds."""
+        return []
+
+    def signal(self) -> tuple[float, bool]:
+        """Hook for strategies: (expected $ move to add to the price estimate, allowed to trade?)."""
+        return 0.0, True
+
     def send(self, side, ask, edge, fair, price, seconds_left, source, t_recv_ns) -> None:
         self.last_order_t = time.monotonic()
         t_send = time.perf_counter_ns()
         if self.live:
             self.order_in_flight = True
             try:
-                resp = self.rest.place_ioc(self.ticker, side, ask, self.count)
+                resp = self.rest.place_ioc(self.ticker, side, ask, self.count, self.exchange_index)
             except Exception as e:
                 resp = {"error": repr(e)}
             finally:
@@ -193,6 +207,7 @@ class Bot:
                     mom = StrikeMomentum(m["ticker"], self.strike, open_ms, self.close_ms)
                     seeded = await asyncio.to_thread(mom.seed_coinbase_candles)
                     self.momentum = mom
+                    self.exchange_index = int(m.get("exchange_index", -1))
                     self.ticker = m["ticker"]
                     print(f"[momentum] seeded {seeded} Coinbase minutes since open")
                     print(f"[market] {self.ticker} strike {self.strike:,.2f} closes {m['close_time']}")
@@ -228,7 +243,7 @@ class Bot:
         print(f"[startup] {'LIVE' if self.live else 'DRY RUN'} | edge >= {self.edge_min} | "
               f"count {self.count} | max pos {self.max_pos} | vol {self.vol:.2f}")
         tasks += [asyncio.create_task(c) for c in
-                  (self.run_market(), self.run_book(), self.run_vol(), self.run_status())]
+                  (self.run_market(), self.run_book(), self.run_vol(), self.run_status(), *self.extra_tasks())]
         try:
             if seconds:
                 await asyncio.sleep(seconds)

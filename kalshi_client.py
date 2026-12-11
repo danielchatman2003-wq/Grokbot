@@ -58,7 +58,7 @@ class KalshiREST:
         markets = [m for m in data.get("markets", []) if m.get("floor_strike") is not None]
         return min(markets, key=lambda m: m["close_time"]) if markets else None
 
-    def place_ioc(self, ticker: str, side: str, price: float, count: int) -> dict:
+    def place_ioc(self, ticker: str, side: str, price: float, count: int, exchange_index: int = -1) -> dict:
         """Buy `count` contracts of `side` ('yes'/'no') at up to `price` dollars, immediate-or-cancel."""
         full = API_PREFIX + "/portfolio/orders"
         body = {
@@ -67,9 +67,9 @@ class KalshiREST:
             "action": "buy",
             "side": side,
             "count": count,
-            "type": "limit",
             f"{side}_price_dollars": f"{price:.4f}",
             "time_in_force": "immediate_or_cancel",
+            "exchange_index": exchange_index,  # markets live on shards; -1 auto-routes by ticker
         }
         r = self.s.post(REST_BASE + full, json=body,
                         headers=signed_headers(self.key_id, self.key, "POST", full), timeout=5)
