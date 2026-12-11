@@ -59,16 +59,21 @@ class KalshiREST:
         return min(markets, key=lambda m: m["close_time"]) if markets else None
 
     def place_ioc(self, ticker: str, side: str, price: float, count: int, exchange_index: int = -1) -> dict:
-        """Buy `count` contracts of `side` ('yes'/'no') at up to `price` dollars, immediate-or-cancel."""
-        full = API_PREFIX + "/portfolio/orders"
+        """Buy `count` contracts of `side` ('yes'/'no') at up to `price` dollars, immediate-or-cancel.
+
+        V2 API: everything is on the YES book. Buying YES = bid at the YES price;
+        buying NO at p = ask on YES at 1 - p.
+        """
+        full = API_PREFIX + "/portfolio/events/orders"
+        book_side, yes_px = ("bid", price) if side == "yes" else ("ask", 1 - price)
         body = {
             "ticker": ticker,
             "client_order_id": str(uuid.uuid4()),
-            "action": "buy",
-            "side": side,
-            "count": count,
-            f"{side}_price_dollars": f"{price:.4f}",
+            "side": book_side,
+            "count": f"{count:.2f}",
+            "price": f"{yes_px:.4f}",
             "time_in_force": "immediate_or_cancel",
+            "self_trade_prevention_type": "taker_at_cross",
             "exchange_index": exchange_index,  # markets live on shards; -1 auto-routes by ticker
         }
         r = self.s.post(REST_BASE + full, json=body,
@@ -81,7 +86,71 @@ class KalshiREST:
         return data
 
 
+class KalshiAsync:
+    """Non-blocking order API (V2) for the market maker: many orders/cancels in flight at once."""
+
+    def __init__(self, key_id, key):
+        import aiohttp
+        self.key_id, self.key = key_id, key
+        self._aiohttp = aiohttp
+        self.session = None
+
+    async def open(self):
+        if self.session is None:
+            self.session = self._aiohttp.ClientSession(
+                base_url=REST_BASE, timeout=self._aiohttp.ClientTimeout(total=5),
+                connector=self._aiohttp.TCPConnector(limit=20, keepalive_timeout=60))
+
+    async def close(self):
+        if self.session:
+            await self.session.close()
+            self.session = None
+
+    async def _req(self, method: str, path: str, body: dict | None = None, params: dict | None = None) -> dict:
+        full = API_PREFIX + path
+        async with self.session.request(method, full, json=body, params=params,
+                                        headers=signed_headers(self.key_id, self.key, method, full)) as r:
+            try:
+                data = await r.json(content_type=None)
+            except Exception:
+                data = {"raw": await r.text()}
+            if not isinstance(data, dict):
+                data = {"data": data}
+            data["_http_status"] = r.status
+            return data
+
+    async def create(self, ticker: str, side: str, price: float, count: int, exchange_index: int,
+                     post_only: bool = True, order_group_id: str | None = None) -> dict:
+        """side = 'bid' or 'ask' on the YES book; price = YES price in dollars. Resting GTC order."""
+        body = {"ticker": ticker, "client_order_id": str(uuid.uuid4()), "side": side,
+                "count": f"{count:.2f}", "price": f"{price:.4f}", "time_in_force": "good_till_canceled",
+                "post_only": post_only, "self_trade_prevention_type": "taker_at_cross",
+                "cancel_order_on_pause": True, "exchange_index": exchange_index}
+        if order_group_id:
+            body["order_group_id"] = order_group_id
+        return await self._req("POST", "/portfolio/events/orders", body)
+
+    async def amend(self, order_id: str, ticker: str, side: str, price: float, count: int,
+                    exchange_index: int) -> dict:
+        body = {"ticker": ticker, "side": side, "price": f"{price:.4f}", "count": f"{count:.2f}",
+                "exchange_index": exchange_index}
+        return await self._req("POST", f"/portfolio/events/orders/{order_id}/amend", body)
+
+    async def cancel(self, order_id: str, ticker: str, exchange_index: int) -> dict:
+        return await self._req("DELETE", f"/portfolio/events/orders/{order_id}",
+                               params={"market_ticker": ticker, "exchange_index": exchange_index})
+
+    async def cancel_all(self) -> dict:
+        return await self._req("DELETE", "/portfolio/events/orders")
+
+    async def create_order_group(self, contracts_limit: int, exchange_index: int) -> dict:
+        return await self._req("POST", "/portfolio/order_groups/create",
+                               {"contracts_limit": contracts_limit, "exchange_index": exchange_index})
+
+
 def filled_count(order_resp: dict) -> float:
+    if order_resp.get("fill_count") is not None:  # V2 response shape
+        return float(order_resp["fill_count"])
     o = order_resp.get("order") or {}
     for k in ("fill_count_fp", "fill_count"):
         if o.get(k) is not None:

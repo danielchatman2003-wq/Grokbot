@@ -41,6 +41,7 @@ class Bot:
         self.ticker: str | None = None
         self.strike: float | None = None
         self.close_ms: int = 0
+        self.center_mode = "rolling"  # fair value centre with >60s left: "rolling" 60s avg or "live" price
         self.exchange_index: int = -1  # Kalshi shard the market lives on (-1 = auto-route)
         self.momentum: StrikeMomentum | None = None  # distance-to-strike momentum, per market
         # order book: price -> size. Kalshi books are bids only; asks come from the other side.
@@ -70,25 +71,10 @@ class Bot:
         st = self.state
         if st.age("brti") > MAX_FEED_AGE_S:
             return
-        price = st.estimated_brti()
-        roll = st.rolling_avg_live()
-        if price is None or roll is None or not self.yes_bids or not self.no_bids:
+        res = self.model_fair()
+        if res is None:
             return
-        drift, active = self.signal()
-        if not active:
-            return
-        price += drift
-        roll += drift
-        now_ms = time.time() * 1000
-        seconds_left = (self.close_ms - now_ms) / 1000
-        if seconds_left < MIN_SECONDS_LEFT:
-            return
-
-        window = None
-        if seconds_left < 60:
-            start = self.close_ms - 60_000
-            window = [p for t, p in st.brti_1s if start <= t < self.close_ms]
-        fair = rolling_avg_fair_yes(roll, price, self.strike, seconds_left, self.vol, window)
+        fair, roll, seconds_left = res
 
         yes_ask = round(1 - max(self.no_bids), 4)
         no_ask = round(1 - max(self.yes_bids), 4)
@@ -108,6 +94,30 @@ class Bot:
             return
 
         self.send(side, ask, edge, fair, roll, seconds_left, source, t_recv_ns)
+
+    def model_fair(self, use_signal: bool = True) -> tuple[float, float, float] | None:
+        """(fair YES, centre price used, seconds left), or None if inputs aren't ready."""
+        st = self.state
+        price = st.estimated_brti()
+        roll = st.rolling_avg_live()
+        if price is None or roll is None or not self.yes_bids or not self.no_bids:
+            return None
+        if use_signal:
+            drift, active = self.signal()
+            if not active:
+                return None
+            price += drift
+            roll += drift
+        seconds_left = (self.close_ms - time.time() * 1000) / 1000
+        if seconds_left < MIN_SECONDS_LEFT:
+            return None
+        window = None
+        if seconds_left < 60:
+            start = self.close_ms - 60_000
+            window = [p for t, p in st.brti_1s if start <= t < self.close_ms]
+        center = roll if self.center_mode == "rolling" else price
+        fair = rolling_avg_fair_yes(center, price, self.strike, seconds_left, self.vol, window)
+        return fair, center, seconds_left
 
     def extra_tasks(self) -> list:
         """Hook for strategies: more coroutines to run alongside the feeds."""
@@ -131,7 +141,8 @@ class Bot:
             t_done = time.perf_counter_ns()
             filled = filled_count(resp)
             self.position[self.ticker] = self.position.get(self.ticker, 0) + filled
-            status = (resp.get("order") or {}).get("status") or resp.get("error") or resp
+            status = (f"order {resp['order_id'][:8]}" if resp.get("order_id")
+                      else (resp.get("order") or {}).get("status") or resp.get("error") or resp)
             result = f"filled {filled:g}/{self.count} status={status} http={resp.get('_http_status')}"
         else:
             t_done = t_send

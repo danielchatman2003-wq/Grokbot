@@ -2,3 +2,4 @@ websockets>=13
 cryptography
 requests
 sortedcontainers
+aiohttp
