@@ -21,6 +21,7 @@ from datetime import datetime
 import websockets
 
 from fair_value import calculate_vol_from_prices, fee, rolling_avg_fair_yes
+from momentum import StrikeMomentum, format_snapshot
 from kalshi_client import KalshiREST, filled_count, signed_headers
 from price_feeds import KALSHI_WS_PATH, KALSHI_WS_URL, PriceState, start_feeds
 
@@ -40,6 +41,7 @@ class Bot:
         self.ticker: str | None = None
         self.strike: float | None = None
         self.close_ms: int = 0
+        self.momentum: StrikeMomentum | None = None  # distance-to-strike momentum, per market
         # order book: price -> size. Kalshi books are bids only; asks come from the other side.
         self.yes_bids: dict[float, float] = {}
         self.no_bids: dict[float, float] = {}
@@ -56,6 +58,12 @@ class Bot:
     # ---------------- hot path ----------------
     def on_update(self, source: str, t_recv_ns: int) -> None:
         self.evals += 1
+        mom = self.momentum
+        if mom is not None:
+            if source == "coinbase":
+                mom.update("coinbase", self.state.coinbase_price)
+            elif source == "brti":
+                mom.update("brti", self.state.brti_price)
         if self.order_in_flight or not self.book_ok or self.strike is None:
             return
         st = self.state
@@ -181,7 +189,12 @@ class Bot:
                     self.book_ok = False
                     self.strike = float(m["floor_strike"])
                     self.close_ms = int(datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp() * 1000)
+                    open_ms = int(datetime.fromisoformat(m["open_time"].replace("Z", "+00:00")).timestamp() * 1000)
+                    mom = StrikeMomentum(m["ticker"], self.strike, open_ms, self.close_ms)
+                    seeded = await asyncio.to_thread(mom.seed_coinbase_candles)
+                    self.momentum = mom
                     self.ticker = m["ticker"]
+                    print(f"[momentum] seeded {seeded} Coinbase minutes since open")
                     print(f"[market] {self.ticker} strike {self.strike:,.2f} closes {m['close_time']}")
             await asyncio.sleep(2)
 
@@ -205,6 +218,8 @@ class Bot:
                   f"{self.last_fair if self.last_fair is not None else float('nan'):.3f} | "
                   f"yes ask {ya} no ask {na} | edges Y{self.last_edges[0]:+.3f} N{self.last_edges[1]:+.3f} | "
                   f"evals {self.evals} | pos {self.position.get(self.ticker, 0):g}")
+            if self.momentum is not None:
+                print(format_snapshot(self.momentum.snapshot()))
 
     async def run(self, seconds: float | None) -> None:
         await asyncio.to_thread(self.rest.warm)
