@@ -139,6 +139,19 @@ class TwapMM:
         if time.monotonic() - self.last_entry_fill < self.a.entry_cooldown:
             # dry run bought 3 NO in 9s chasing one fast move: space the entries out
             return None, None, "cooldown after fill"
+        if self.pos[want] > 1e-9 and self.no_bids and self.yes_bids:
+            # Live 21:16:42: added a 2nd NO @61c while the 1st (63c) was 3c down; both stopped
+            # out at 52c = -20c. Never average down: only add while the position isn't losing.
+            bid_w = max(self.yes_bids) if want == "YES" else max(self.no_bids)
+            if bid_w < self.cost[want] / self.pos[want] - 1e-9:
+                return None, None, f"{want} underwater: no averaging down"
+        if self.a.mid_confirm >= 0 and self.cb.ready and self.cb.mid() is not None:
+            # Live: all three stop-outs were NO buys while the Coinbase mid was well ABOVE the 60s
+            # TWAP (price rising toward YES; the TWAP lags ~30s). Only enter when the live mid
+            # isn't moving against the side by more than mid_confirm dollars.
+            lead = self.cb.mid() - self.cb.mid_twap.value()
+            if (want == "NO" and lead > self.a.mid_confirm) or (want == "YES" and lead < -self.a.mid_confirm):
+                return None, None, f"CB mid moving against {want} ({lead:+.2f} vs TWAP)"
         if want == "YES":
             px = max(self.yes_bids)                  # join the best YES bid
             pay = px
@@ -655,6 +668,8 @@ def main() -> None:
                     help="if a maker stop sell is still unfilled after N seconds, cross as a taker (0 = never)")
     ap.add_argument("--group-limit", type=int, default=40,
                     help="Kalshi order-group cap: total contracts filled (buys + sells) per market")
+    ap.add_argument("--mid-confirm", type=float, default=5.0,
+                    help="skip entries when the Coinbase mid is this many $ past the TWAP against the side (-1 = off)")
     ap.add_argument("--entry-cooldown", type=float, default=10.0, help="seconds after an entry fill before the next entry")
     ap.add_argument("--max-errors", type=int, default=5, help="halt after this many order errors")
     ap.add_argument("--status-s", type=float, default=15.0)
