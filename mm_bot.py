@@ -33,6 +33,7 @@ from datetime import datetime
 
 import websockets
 
+from fair_value import fee
 from kalshi_client import KalshiAsync, signed_headers
 from obi_bot import MIN_SAMPLES, OBIBot
 from price_feeds import KALSHI_WS_PATH, KALSHI_WS_URL
@@ -77,7 +78,7 @@ class MarketMaker(OBIBot):
                  max_disagree: float, center_mode: str, min_edge: float, toxic_usd: float,
                  obi_pull: float, toxic_cooldown: float, fill_cooldown: float, kalshi_toxic: float,
                  fair_tau: float, exit_edge: float, trend_window: float, trend_cents: float,
-                 trend_usd: float, max_lean: float):
+                 trend_usd: float, max_lean: float, stop_loss: float, stop_cooldown: float):
         super().__init__(live, 1.0, size, max_inv, band, horizon, 0.0)
         self.size, self.half_spread, self.pull_edge = size, half_spread, pull_edge
         self.max_inv, self.inv_skew, self.stop_s, self.requote_s = max_inv, inv_skew, stop_s, requote_s
@@ -101,6 +102,8 @@ class MarketMaker(OBIBot):
         self.fair_ema_ticker: str | None = None
         self.fair_tau, self.exit_edge = fair_tau, exit_edge
         self.max_lean = max_lean
+        self.stop_loss, self.stop_cooldown = stop_loss, stop_cooldown
+        self.stopping = False
         self.last_model: float | None = None
         self.trend_window, self.trend_cents, self.trend_usd = trend_window, trend_cents, trend_usd
         self.last_trend = (0.0, 0.0)
@@ -275,7 +278,55 @@ class MarketMaker(OBIBot):
                 return now_p - p
         return now_p - h[0][1]
 
+    def check_stop_loss(self, t_recv_ns: int) -> bool:
+        """Exit now (IOC, taker) if the position is down `stop_loss` per contract at the price we
+        could sell at right now. Paper test: a YES bought at 42c rode down to ~0.5c because the
+        resting exit quote at fair value never got hit in a fast slide."""
+        if abs(self.inv) < 1e-9 or self.stopping or not self.yes_bids or not self.no_bids:
+            return False
+        best_bid = max(self.yes_bids)
+        best_ask = 1 - max(self.no_bids)
+        avg = -self.cash / self.inv  # average YES price paid (long) or received (short)
+        if self.inv > 0:
+            loss, exit_side, exit_px = avg - best_bid, "ask", best_bid   # sell YES at the bid
+        else:
+            loss, exit_side, exit_px = best_ask - avg, "bid", best_ask   # buy YES back at the ask
+        if loss < self.stop_loss:
+            return False
+        self.stopping = True
+        self.stats["stops"] = self.stats.get("stops", 0) + 1
+        for s in ("bid", "ask"):
+            self.block_until[s] = max(self.block_until[s], time.monotonic() + self.stop_cooldown)
+        self.launch(self.do_stop(exit_side, exit_px, abs(self.inv), avg, loss, t_recv_ns))
+        return True
+
+    async def do_stop(self, side: str, px: float, count: float, avg: float, loss: float, t_recv_ns: int) -> None:
+        lat = self._lat(t_recv_ns)
+        try:
+            for s, q in self.quotes.items():  # pull resting quotes first
+                if q.order_id and not q.busy:
+                    q.busy = True
+                    await self.do_cancel(s, t_recv_ns)
+            held = "YES" if side == "ask" else "NO"
+            print(f"[mm] {self._t()} STOP-LOSS: {count:g} {held} down {100 * loss:.1f}c/contract "
+                  f"(avg {avg:.3f}) -> exit now at YES {px:.3f} | {lat}")
+            if not self.live:
+                self.record_fill(side, px, count, "paper STOP (taker)")
+                self.cash -= fee(px) * count  # taker fee on the exit
+            else:
+                r = await self.api.ioc(self.ticker, side, px, count, self.exchange_index)
+                filled = float(r.get("fill_count") or 0)
+                print(f"[mm] stop IOC: filled {filled:g}/{count:g} http {r.get('_http_status')} {r if not filled else ''}")
+                if filled > 0:  # the fill channel won't match this order to a quote, so book it here
+                    avg_px = float(r.get("average_fill_price") or px)
+                    self.record_fill(side, avg_px, filled, "live STOP (taker)")
+                    self.cash -= float(r.get("average_fee_paid") or fee(avg_px)) * filled
+        finally:
+            self.stopping = False
+
     def requote(self, t_recv_ns: int) -> None:
+        if self.check_stop_loss(t_recv_ns):
+            return
         bid, ask, center, fair = self.targets()
         self.last_center = center
         now = time.monotonic()
@@ -647,6 +698,9 @@ if __name__ == "__main__":
                     help="Kalshi mid move over the window that counts as a trend, $")
     ap.add_argument("--trend-usd", type=float, default=15.0,
                     help="BTC distance-to-K move over the window that counts as a trend, $")
+    ap.add_argument("--stop-loss", type=float, default=0.05,
+                    help="exit with an IOC if the position is down this much per contract, $")
+    ap.add_argument("--stop-cooldown", type=float, default=10.0, help="seconds to stay out after a stop")
     ap.add_argument("--band", type=int, default=25)
     ap.add_argument("--horizon", type=int, default=5)
     ap.add_argument("--seconds", type=float, default=None)
@@ -655,5 +709,5 @@ if __name__ == "__main__":
                      a.requote_s, a.group_limit, a.band, a.horizon, a.max_disagree, a.center,
                      a.min_edge, a.toxic_usd, a.obi_pull, a.toxic_cooldown, a.fill_cooldown, a.kalshi_toxic,
                      a.fair_tau, a.exit_edge, a.trend_window, a.trend_cents, a.trend_usd,
-                     a.max_lean)
+                     a.max_lean, a.stop_loss, a.stop_cooldown)
     asyncio.run(mm.run(a.seconds))

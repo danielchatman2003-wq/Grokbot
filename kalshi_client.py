@@ -138,6 +138,13 @@ class KalshiAsync:
             body["order_group_id"] = order_group_id
         return await self._req("POST", "/portfolio/events/orders", body)
 
+    async def ioc(self, ticker: str, side: str, price: float, count: float, exchange_index: int) -> dict:
+        """Take liquidity now: side 'bid' buys YES up to price, 'ask' sells YES (buys NO) down to price."""
+        body = {"ticker": ticker, "client_order_id": str(uuid.uuid4()), "side": side,
+                "count": f"{count:.2f}", "price": f"{price:.4f}", "time_in_force": "immediate_or_cancel",
+                "self_trade_prevention_type": "taker_at_cross", "exchange_index": exchange_index}
+        return await self._req("POST", "/portfolio/events/orders", body)
+
     async def amend(self, order_id: str, ticker: str, side: str, price: float, count: int,
                     exchange_index: int) -> dict:
         body = {"ticker": ticker, "side": side, "price": f"{price:.4f}", "count": f"{count:.2f}",
