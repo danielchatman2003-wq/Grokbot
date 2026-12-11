@@ -1,0 +1,230 @@
+"""Kalshi 15-minute BTC bot: price tick -> fair value -> edge -> IOC order, in one pass.
+
+Single asyncio thread. The price-to-order path has no sleeps, timers or batching:
+every Coinbase trade, BRTI tick or order-book change calls evaluate() directly, and
+if the edge clears the threshold the IOC order is sent right there.
+
+Off the hot path (background tasks): volatility refresh every 5s, market rollover
+check every 2s, status line every 5s.
+
+DRY RUN by default. Pass --live to send real orders.
+"""
+import argparse
+import asyncio
+import json
+import time
+from datetime import datetime
+
+import websockets
+
+from fair_value import calculate_vol_from_prices, fee, settlement_fair_yes
+from kalshi_client import KalshiREST, filled_count, signed_headers
+from price_feeds import KALSHI_WS_PATH, KALSHI_WS_URL, PriceState, start_feeds
+
+VOL_REFRESH_S = 5.0
+MAX_FEED_AGE_S = 2.0       # skip trading if BRTI is older than this
+MIN_ORDER_GAP_S = 0.25     # guard against firing a burst of orders on consecutive ticks
+MIN_SECONDS_LEFT = 2.0     # don't trade in the final seconds
+
+
+class Bot:
+    def __init__(self, live: bool, edge: float, count: int, max_pos: int):
+        self.live, self.edge_min, self.count, self.max_pos = live, edge, count, max_pos
+        self.state = PriceState()
+        self.rest = KalshiREST()
+        self.vol = 8.0
+        # current market
+        self.ticker: str | None = None
+        self.strike: float | None = None
+        self.close_ms: int = 0
+        # order book: price -> size. Kalshi books are bids only; asks come from the other side.
+        self.yes_bids: dict[float, float] = {}
+        self.no_bids: dict[float, float] = {}
+        self.book_ok = False
+        # risk
+        self.position: dict[str, float] = {}   # ticker -> contracts bought this run
+        self.last_order_t = 0.0
+        self.order_in_flight = False
+        # stats
+        self.evals = 0
+        self.last_fair: float | None = None
+        self.last_edges = (0.0, 0.0)
+
+    # ---------------- hot path ----------------
+    def on_update(self, source: str, t_recv_ns: int) -> None:
+        self.evals += 1
+        if self.order_in_flight or not self.book_ok or self.strike is None:
+            return
+        st = self.state
+        if st.age("brti") > MAX_FEED_AGE_S:
+            return
+        price = st.estimated_brti()
+        if price is None or not self.yes_bids or not self.no_bids:
+            return
+        now_ms = time.time() * 1000
+        seconds_left = (self.close_ms - now_ms) / 1000
+        if seconds_left < MIN_SECONDS_LEFT:
+            return
+
+        window = None
+        if seconds_left < 60:
+            start = self.close_ms - 60_000
+            window = [p for t, p in st.brti_1s if start <= t < self.close_ms]
+        fair = settlement_fair_yes(price, self.strike, seconds_left, self.vol, window)
+
+        yes_ask = round(1 - max(self.no_bids), 4)
+        no_ask = round(1 - max(self.yes_bids), 4)
+        yes_edge = fair - yes_ask - fee(yes_ask)
+        no_edge = (1 - fair) - no_ask - fee(no_ask)
+        self.last_fair, self.last_edges = fair, (yes_edge, no_edge)
+
+        if yes_edge >= no_edge:
+            side, ask, edge = "yes", yes_ask, yes_edge
+        else:
+            side, ask, edge = "no", no_ask, no_edge
+        if edge < self.edge_min or not (0 < ask < 1):
+            return
+        if self.position.get(self.ticker, 0) + self.count > self.max_pos:
+            return
+        if time.monotonic() - self.last_order_t < MIN_ORDER_GAP_S:
+            return
+
+        self.send(side, ask, edge, fair, price, seconds_left, source, t_recv_ns)
+
+    def send(self, side, ask, edge, fair, price, seconds_left, source, t_recv_ns) -> None:
+        self.last_order_t = time.monotonic()
+        t_send = time.perf_counter_ns()
+        if self.live:
+            self.order_in_flight = True
+            try:
+                resp = self.rest.place_ioc(self.ticker, side, ask, self.count)
+            except Exception as e:
+                resp = {"error": repr(e)}
+            finally:
+                self.order_in_flight = False
+            t_done = time.perf_counter_ns()
+            filled = filled_count(resp)
+            self.position[self.ticker] = self.position.get(self.ticker, 0) + filled
+            status = (resp.get("order") or {}).get("status") or resp.get("error") or resp
+            result = f"filled {filled:g}/{self.count} status={status} http={resp.get('_http_status')}"
+        else:
+            t_done = t_send
+            self.position[self.ticker] = self.position.get(self.ticker, 0) + self.count
+            result = "DRY RUN (not sent)"
+        # Log after the order so printing never delays it.
+        print(f"[ORDER] {datetime.now().strftime('%H:%M:%S.%f')} {self.ticker} BUY {self.count} {side.upper()} "
+              f"@ {ask:.4f} | fair {fair:.3f} edge {edge:+.3f} | est BRTI {price:,.2f} strike {self.strike:,.2f} "
+              f"| {seconds_left:.1f}s left | trigger={source}\n"
+              f"        tick->send {(t_send - t_recv_ns) / 1000:,.0f} us | send->response "
+              f"{(t_done - t_send) / 1000:,.0f} us | {result}")
+
+    # ---------------- order book feed ----------------
+    async def run_book(self) -> None:
+        while True:
+            ticker = self.ticker
+            if ticker is None:
+                await asyncio.sleep(0.2)
+                continue
+            self.book_ok = False
+            try:
+                hdrs = signed_headers(self.rest.key_id, self.rest.key, "GET", KALSHI_WS_PATH)
+                async with websockets.connect(KALSHI_WS_URL, additional_headers=hdrs, ping_interval=20) as ws:
+                    await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {
+                        "channels": ["orderbook_delta"], "market_tickers": [ticker]}}))
+                    last_seq = None
+                    while self.ticker == ticker:
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), 1.0)
+                        except asyncio.TimeoutError:
+                            continue  # loop re-checks for market rollover
+                        t_recv = time.perf_counter_ns()
+                        m = json.loads(raw)
+                        typ, body = m.get("type"), m.get("msg", {})
+                        if typ == "orderbook_snapshot":
+                            self.yes_bids = {float(p): float(s) for p, s in body.get("yes_dollars_fp", [])}
+                            self.no_bids = {float(p): float(s) for p, s in body.get("no_dollars_fp", [])}
+                            last_seq, self.book_ok = m.get("seq"), True
+                        elif typ == "orderbook_delta":
+                            seq = m.get("seq")
+                            if last_seq is not None and seq != last_seq + 1:
+                                print(f"[book] sequence gap {last_seq}->{seq}; resubscribing")
+                                break
+                            last_seq = seq
+                            book = self.yes_bids if body["side"] == "yes" else self.no_bids
+                            p = float(body["price_dollars"])
+                            size = book.get(p, 0.0) + float(body["delta_fp"])
+                            if size <= 1e-9:
+                                book.pop(p, None)
+                            else:
+                                book[p] = size
+                            self.on_update("book", t_recv)
+                        elif typ == "error":
+                            print(f"[book] error: {m}")
+            except Exception as e:
+                print(f"[book] disconnected: {e!r}; reconnecting")
+                await asyncio.sleep(1)
+
+    # ---------------- background (off the hot path) ----------------
+    async def run_market(self) -> None:
+        while True:
+            if self.ticker is None or time.time() * 1000 >= self.close_ms:
+                try:
+                    m = await asyncio.to_thread(self.rest.current_btc15_market)
+                except Exception as e:
+                    m = None
+                    print(f"[market] lookup failed: {e!r}")
+                if m and m["ticker"] != self.ticker:
+                    self.book_ok = False
+                    self.strike = float(m["floor_strike"])
+                    self.close_ms = int(datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp() * 1000)
+                    self.ticker = m["ticker"]
+                    print(f"[market] {self.ticker} strike {self.strike:,.2f} closes {m['close_time']}")
+            await asyncio.sleep(2)
+
+    async def run_vol(self) -> None:
+        while True:
+            self.vol = calculate_vol_from_prices(list(self.state.minute_closes))
+            await asyncio.sleep(VOL_REFRESH_S)
+
+    async def run_status(self) -> None:
+        while True:
+            await asyncio.sleep(5)
+            st = self.state
+            secs = (self.close_ms - time.time() * 1000) / 1000 if self.close_ms else 0
+            ya = round(1 - max(self.no_bids), 4) if self.no_bids else None
+            na = round(1 - max(self.yes_bids), 4) if self.yes_bids else None
+            est = st.estimated_brti()
+            print(f"[status] {self.ticker} {secs:5.0f}s left | est BRTI {est or 0:,.2f} vs strike "
+                  f"{self.strike or 0:,.2f} | vol {self.vol:.2f} | fair "
+                  f"{self.last_fair if self.last_fair is not None else float('nan'):.3f} | "
+                  f"yes ask {ya} no ask {na} | edges Y{self.last_edges[0]:+.3f} N{self.last_edges[1]:+.3f} | "
+                  f"evals {self.evals} | pos {self.position.get(self.ticker, 0):g}")
+
+    async def run(self, seconds: float | None) -> None:
+        await asyncio.to_thread(self.rest.warm)
+        tasks = await start_feeds(self.state, on_price=self.on_update)
+        self.vol = calculate_vol_from_prices(list(self.state.minute_closes))
+        print(f"[startup] {'LIVE' if self.live else 'DRY RUN'} | edge >= {self.edge_min} | "
+              f"count {self.count} | max pos {self.max_pos} | vol {self.vol:.2f}")
+        tasks += [asyncio.create_task(c) for c in
+                  (self.run_market(), self.run_book(), self.run_vol(), self.run_status())]
+        try:
+            if seconds:
+                await asyncio.sleep(seconds)
+            else:
+                await asyncio.gather(*tasks)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", action="store_true", help="send real orders (default: dry run)")
+    ap.add_argument("--edge", type=float, default=0.05, help="min edge after fees, in dollars per contract")
+    ap.add_argument("--count", type=int, default=1, help="contracts per order")
+    ap.add_argument("--max-pos", type=int, default=5, help="max contracts bought per market")
+    ap.add_argument("--seconds", type=float, default=None, help="stop after N seconds")
+    a = ap.parse_args()
+    asyncio.run(Bot(a.live, a.edge, a.count, a.max_pos).run(a.seconds))

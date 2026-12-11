@@ -24,6 +24,34 @@ def fair_yes_probability(
     return min(max(p, 0.01), 0.99)
 
 
+def settlement_fair_yes(
+    price: float,
+    strike: float,
+    seconds_left: float,
+    vol_per_sqrt_second: float,
+    window_prices: list[float] | None = None,
+) -> float:
+    """P(Yes) when settlement = average of the 60 one-second BRTI values before close.
+
+    seconds_left >= 60: averaging the last minute removes some variance:
+        Var = vol^2 * (T - 60) + vol^2 * 60 / 3 = vol^2 * (T - 40)
+    seconds_left < 60: part of the average is already known (window_prices). The rest is
+    projected at the current price; its std shrinks as vol * m^1.5 / (60 * sqrt(3)).
+    """
+    if seconds_left >= 60:
+        mean = price
+        std = vol_per_sqrt_second * math.sqrt(max(seconds_left - 40, 1))
+    else:
+        known = (window_prices or [])[:60]
+        m = max(60 - len(known), 0)
+        mean = (sum(known) + m * price) / 60
+        std = vol_per_sqrt_second * m ** 1.5 / (60 * math.sqrt(3))
+    if std <= 1e-9:
+        return 0.99 if mean >= strike else 0.01
+    p = 0.5 * (1 + math.erf((mean - strike) / std / math.sqrt(2)))
+    return min(max(p, 0.01), 0.99)
+
+
 def calculate_vol_from_prices(prices: list[float]) -> float:
     """
     prices = list of recent 1-minute closes (newest last)

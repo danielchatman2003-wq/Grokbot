@@ -1,24 +1,26 @@
 """Live BTC price feeds: Coinbase trades (fastest) + Kalshi BRTI (settlement index).
 
-Price data only. No orders, no strategy.
+Price data only. Each feed calls an optional on_price(source, t_recv_ns) callback right
+after updating state, so a strategy can react in the same pass with no sleeps or batching.
 """
 import asyncio
-import base64
 import json
-import os
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Callable
 
 import requests
 import websockets
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+
+from kalshi_client import load_kalshi_key, signed_headers
 
 KALSHI_WS_URL = "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
 KALSHI_WS_PATH = "/trade-api/ws/v2"
 COINBASE_WS_URL = "wss://ws-feed.exchange.coinbase.com"
 COINBASE_CANDLES_URL = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
+
+OnPrice = Callable[[str, int], None] | None
 
 
 @dataclass
@@ -27,8 +29,11 @@ class PriceState:
     coinbase_ts: float = 0.0          # local time.time() of last update
     brti_price: float | None = None   # raw 5Hz BRTI tick
     brti_ts: float = 0.0
+    coinbase_at_brti: float | None = None  # Coinbase price when the last BRTI tick arrived
     brti_avg_60s: float | None = None # Kalshi's rolling 60s average (1Hz channel)
     brti_avg_ts: float = 0.0
+    # 1Hz BRTI values (time_ms, price): settlement uses the average of 60 of these
+    brti_1s: deque = field(default_factory=lambda: deque(maxlen=180))
     # 1-minute BRTI closes (newest last), for calculate_vol_from_prices
     minute_closes: deque = field(default_factory=lambda: deque(maxlen=60))
     _cur_minute: int | None = None
@@ -40,6 +45,15 @@ class PriceState:
         self._cur_minute = minute
         self.brti_price = price
         self.brti_ts = time.time()
+        self.coinbase_at_brti = self.coinbase_price
+
+    def estimated_brti(self) -> float | None:
+        """Best guess of BRTI right now: last BRTI + Coinbase's move since that tick."""
+        if self.brti_price is None:
+            return None
+        if self.coinbase_price is None or self.coinbase_at_brti is None:
+            return self.brti_price
+        return self.brti_price + (self.coinbase_price - self.coinbase_at_brti)
 
     def age(self, which: str) -> float:
         """Seconds since the last update: 'coinbase', 'brti' or 'avg'."""
@@ -47,55 +61,36 @@ class PriceState:
         return time.time() - ts if ts else float("inf")
 
 
-def _load_kalshi_key():
-    key_id = os.environ.get("KALSHI_API_KEY_ID") or open(os.path.expanduser("~/.kalshi/key_id")).read().strip()
-    key_path = os.environ.get("KALSHI_PRIVATE_KEY_PATH", os.path.expanduser("~/.kalshi/private_key.pem"))
-    with open(key_path, "rb") as f:
-        key = serialization.load_pem_private_key(f.read(), None)
-    return key_id, key
-
-
-def _kalshi_headers(key_id, key) -> dict:
-    ts = str(int(time.time() * 1000))
-    msg = (ts + "GET" + KALSHI_WS_PATH).encode()
-    if isinstance(key, rsa.RSAPrivateKey):
-        sig = key.sign(msg, padding.PSS(mgf=padding.MGF1(hashes.SHA256()),
-                                        salt_length=padding.PSS.DIGEST_LENGTH), hashes.SHA256())
-    else:  # Ed25519
-        sig = key.sign(msg)
-    return {
-        "KALSHI-ACCESS-KEY": key_id,
-        "KALSHI-ACCESS-SIGNATURE": base64.b64encode(sig).decode(),
-        "KALSHI-ACCESS-TIMESTAMP": ts,
-    }
-
-
-async def run_coinbase(state: PriceState) -> None:
+async def run_coinbase(state: PriceState, on_price: OnPrice = None) -> None:
     sub = {"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["matches"]}
     while True:
         try:
             async with websockets.connect(COINBASE_WS_URL, ping_interval=20) as ws:
                 await ws.send(json.dumps(sub))
                 async for raw in ws:
+                    t_recv = time.perf_counter_ns()
                     m = json.loads(raw)
                     if m.get("type") in ("match", "last_match"):
                         state.coinbase_price = float(m["price"])
                         state.coinbase_ts = time.time()
+                        if on_price:
+                            on_price("coinbase", t_recv)
         except Exception as e:
             print(f"[coinbase] disconnected: {e!r}; reconnecting in 2s")
             await asyncio.sleep(2)
 
 
-async def run_kalshi_brti(state: PriceState) -> None:
-    key_id, key = _load_kalshi_key()
+async def run_kalshi_brti(state: PriceState, on_price: OnPrice = None) -> None:
+    key_id, key = load_kalshi_key()
     sub = {"id": 1, "cmd": "subscribe",
            "params": {"channels": ["cfbenchmarks_value_5hz", "cfbenchmarks_value"], "index_ids": ["BRTI"]}}
     while True:
         try:
-            async with websockets.connect(KALSHI_WS_URL, additional_headers=_kalshi_headers(key_id, key),
-                                          ping_interval=20) as ws:
+            async with websockets.connect(KALSHI_WS_URL, ping_interval=20,
+                                          additional_headers=signed_headers(key_id, key, "GET", KALSHI_WS_PATH)) as ws:
                 await ws.send(json.dumps(sub))
                 async for raw in ws:
+                    t_recv = time.perf_counter_ns()
                     m = json.loads(raw)
                     t, body = m.get("type"), m.get("msg", {})
                     if body.get("index_id") != "BRTI":
@@ -104,7 +99,11 @@ async def run_kalshi_brti(state: PriceState) -> None:
                         continue
                     if t == "cfbenchmarks_value_5hz":
                         state._record_brti(float(body["value_usd"]), int(body["source_ts_ms"]))
+                        if on_price:
+                            on_price("brti", t_recv)
                     elif t == "cfbenchmarks_value":
+                        d = json.loads(body["data"])
+                        state.brti_1s.append((int(d["time"]), float(d["value"])))
                         avg = body.get("avg_60s_data") or {}
                         if avg.get("value") is not None:
                             state.brti_avg_60s = float(avg["value"])
@@ -140,7 +139,8 @@ def seed_minute_closes(state: PriceState, n: int = 60) -> int:
     return len(closes)
 
 
-async def start_feeds(state: PriceState, seed_history: bool = True) -> list[asyncio.Task]:
+async def start_feeds(state: PriceState, seed_history: bool = True,
+                      on_price: OnPrice = None) -> list[asyncio.Task]:
     """Seed 1-minute closes from Coinbase history, then start both live feeds.
 
     Live BRTI closes keep appending to state.minute_closes (max 60), so the oldest
@@ -149,7 +149,8 @@ async def start_feeds(state: PriceState, seed_history: bool = True) -> list[asyn
     if seed_history:
         loaded = await asyncio.to_thread(seed_minute_closes, state)
         print(f"[startup] loaded {loaded} one-minute closes from Coinbase")
-    return [asyncio.create_task(run_coinbase(state)), asyncio.create_task(run_kalshi_brti(state))]
+    return [asyncio.create_task(run_coinbase(state, on_price)),
+            asyncio.create_task(run_kalshi_brti(state, on_price))]
 
 
 if __name__ == "__main__":
