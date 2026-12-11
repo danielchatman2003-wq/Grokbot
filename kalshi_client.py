@@ -66,6 +66,14 @@ class KalshiREST:
                 return float(p.get("position_fp") or 0)
         return 0.0
 
+    def market_position_detail(self, ticker: str) -> tuple[float, float]:
+        """(net contracts: + = YES, - = NO; $ cost of that position per Kalshi's market_exposure)."""
+        d = self._get("/portfolio/positions", {"ticker": ticker})
+        for p in d.get("market_positions", []):
+            if p.get("ticker") == ticker:
+                return float(p.get("position_fp") or 0), float(p.get("market_exposure_dollars") or 0)
+        return 0.0, 0.0
+
     def place_ioc(self, ticker: str, side: str, price: float, count: int, exchange_index: int = -1) -> dict:
         """Buy `count` contracts of `side` ('yes'/'no') at up to `price` dollars, immediate-or-cancel.
 

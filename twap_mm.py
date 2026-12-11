@@ -39,6 +39,14 @@ OUT = os.path.join(os.path.dirname(__file__), "analysis", "output")
 FILLS_CSV = os.path.join(OUT, "twap_mm_fills.csv")
 
 
+def grid_up(p: float) -> float:
+    """Round a price UP onto Kalshi's tick grid. Live: average 52.5c + 1c = 53.5c was rejected as an
+    invalid price (1c steps between 10c and 90c), five times, and halted the bot holding 2 YES."""
+    import math
+    t = tick(p)
+    return round(math.ceil(round(p / t, 6)) * t, 4)
+
+
 def tick(p: float) -> float:
     """Kalshi price step: 0.1c below 10c and above 90c, 1c in between."""
     return 0.001 if p < 0.10 - 1e-9 or p >= 0.90 - 1e-9 else 0.01
@@ -141,9 +149,10 @@ class TwapMM:
         avg = self.cost[w] / self.pos[w]
         best_bid_w = max(self.yes_bids) if w == "YES" else max(self.no_bids)
         best_ask_w = 1 - max(self.no_bids) if w == "YES" else 1 - max(self.yes_bids)
-        sell = max(round(avg + tick(avg), 4), round(best_ask_w, 4))
+        sell = max(grid_up(avg + tick(avg)), round(best_ask_w, 4))
         if sell <= best_bid_w + 1e-9:            # would cross (post-only rejects): rest one tick above
             sell = round(best_bid_w + tick(best_bid_w), 4)
+        sell = grid_up(sell)
         sell = min(sell, 0.999)
         # selling YES = ask on the YES book at `sell`; selling NO at `sell` = bid on the YES book at 1-sell
         yes_px = sell if w == "YES" else round(1 - sell, 4)
@@ -388,15 +397,16 @@ class TwapMM:
         self.proceeds = {"YES": 0.0, "NO": 0.0}
         if self.live:
             try:
-                held = await asyncio.to_thread(self.rest.market_position, self.ticker)
+                held, exposure = await asyncio.to_thread(self.rest.market_position_detail, self.ticker)
             except Exception as e:
                 self.halted = True
                 print(f"[twap] couldn't read position ({e!r}): HALTED")
                 return
+            # resume what we hold, at Kalshi's own cost for it, so the exit is priced right
             if held > 0:
-                self.pos["YES"] = held
+                self.pos["YES"], self.cost["YES"] = held, exposure
             elif held < 0:
-                self.pos["NO"] = -held
+                self.pos["NO"], self.cost["NO"] = -held, exposure
             # Kalshi's order-group limit counts every contract FILLED in the group (sells too), not the
             # position: a cap of 3 rejected all orders after 2 round trips. It's a runaway backstop.
             g = await self.api.create_order_group(int(self.a.group_limit), self.xi)
@@ -404,7 +414,8 @@ class TwapMM:
             if not self.group_id:
                 print(f"[twap] order group create failed: {json.dumps(g)[:200]} (continuing; per-order caps still apply)")
         print(f"[twap] === market {self.ticker} | K {self.K:,.2f} | closes {m['close_time']} | "
-              f"held YES {self.pos['YES']:g} NO {self.pos['NO']:g} | {'LIVE' if self.live else 'DRY RUN'} ===")
+              f"held YES {self.pos['YES']:g} NO {self.pos['NO']:g} (cost ${self.cost['YES'] + self.cost['NO']:.2f}) | "
+              f"{'LIVE' if self.live else 'DRY RUN'} ===")
 
     async def run_kalshi(self) -> None:
         """Kalshi order book + trades for the current market, and our own fills."""
