@@ -88,6 +88,42 @@ def simulate(mk, stop, cooldown=10.0, last_s=15.0, lo=0.05, hi=0.95, taker_aware
     return trades
 
 
+def simulate_back_of_queue(mk, stop, cooldown=10.0, last_s=15.0, lo=0.05, hi=0.95):
+    """Pessimistic bound: we sit at the BACK of the queue. Our bid on side w (joined at the price
+    of the last print, re-joined higher if the market moves up) fills only when a later print
+    trades BELOW it (the whole level was eaten). Our exit at entry + 1 tick fills only when a
+    print trades ABOVE it. Stop: first print at entry - stop or lower, sold at that print."""
+    tape, close, res = mk["tape"], mk["close"], mk["result"]
+    trades, pos, ready, bid = [], None, 0.0, None   # bid = (side, price) while flat
+    for t, nop, tk in tape:
+        if pos is None:
+            if t < ready or t > close - last_s:
+                bid = None
+                continue
+            w = "no" if nop > 0.5 else "yes" if nop < 0.5 else None
+            if w is None:
+                bid = None
+                continue
+            q = nop if w == "no" else round(1 - nop, 4)
+            if bid is None or bid[0] != w:
+                bid = (w, q) if lo <= q <= hi else None
+            elif q > bid[1] + 1e-9:
+                bid = (w, q) if lo <= q <= hi else None          # market moved up: re-join (back of queue)
+            elif q < bid[1] - 1e-9:
+                pos, bid = (w, bid[1], t), None                    # traded through us: filled at our bid
+            continue
+        w, e, t0 = pos
+        q = nop if w == "no" else round(1 - nop, 4)
+        if q > e + tick(e) + 1e-9:
+            trades.append(("win", tick(e), t - t0)); pos, ready = None, t + cooldown
+        elif stop is not None and q <= e - stop + 1e-9:
+            trades.append(("stop", q - e, t - t0)); pos, ready = None, t + cooldown
+    if pos is not None:
+        w, e, t0 = pos
+        trades.append(("settle", (1.0 if res == w else 0.0) - e, close - t0))
+    return trades
+
+
 def summarise(name, per_market):
     all_t = [x for ts_ in per_market for x in ts_]
     n = len(all_t)
@@ -113,3 +149,6 @@ if __name__ == "__main__":
         print("--- fills on any print (optimistic) ---" if not aware else "--- fills only when the taker trades into us (realistic) ---")
         for s in STOPS:
             summarise("no stop" if s is None else f"stop {int(s*100)}c", [simulate(m, s, taker_aware=aware) for m in data.values()])
+    print("--- back of the queue: fills only when price trades THROUGH our level (pessimistic) ---")
+    for s in STOPS:
+        summarise("no stop" if s is None else f"stop {int(s*100)}c", [simulate_back_of_queue(m, s) for m in data.values()])
