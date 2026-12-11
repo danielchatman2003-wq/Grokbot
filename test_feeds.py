@@ -19,6 +19,8 @@ def fmt(x):
 async def main():
     state = PriceState()
     tasks = await start_feeds(state)
+    startup_vol = calculate_vol_from_prices(list(state.minute_closes))
+    print(f"[startup] initial vol {startup_vol:.2f} from {len(state.minute_closes)} closes\n")
     stale_count = 0
     try:
         for i in range(RUN_SECONDS // PRINT_EVERY):

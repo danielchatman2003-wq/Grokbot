@@ -10,6 +10,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 
+import requests
 import websockets
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -17,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 KALSHI_WS_URL = "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
 KALSHI_WS_PATH = "/trade-api/ws/v2"
 COINBASE_WS_URL = "wss://ws-feed.exchange.coinbase.com"
+COINBASE_CANDLES_URL = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
 
 
 @dataclass
@@ -112,7 +114,41 @@ async def run_kalshi_brti(state: PriceState) -> None:
             await asyncio.sleep(2)
 
 
-async def start_feeds(state: PriceState) -> list[asyncio.Task]:
+def load_coinbase_closes(n: int = 60) -> list[float]:
+    """Last n completed 1-minute BTC-USD closes from Coinbase's public REST API (oldest first).
+
+    No API key needed. Returns [] on any error so the bot can still start.
+    """
+    try:
+        r = requests.get(COINBASE_CANDLES_URL, params={"granularity": 60},
+                         headers={"User-Agent": "kalshi-btc-bot"}, timeout=10)
+        r.raise_for_status()
+        candles = r.json()  # [[time, low, high, open, close, volume], ...] newest first
+    except Exception as e:
+        print(f"[coinbase candles] failed: {e!r}")
+        return []
+    current_minute_start = int(time.time()) // 60 * 60
+    done = [c for c in candles if c[0] < current_minute_start]  # drop the minute still in progress
+    done.sort(key=lambda c: c[0])
+    return [float(c[4]) for c in done[-n:]]
+
+
+def seed_minute_closes(state: PriceState, n: int = 60) -> int:
+    """Fill state.minute_closes with historical closes. Returns how many were loaded."""
+    closes = load_coinbase_closes(n)
+    state.minute_closes.extend(closes)
+    return len(closes)
+
+
+async def start_feeds(state: PriceState, seed_history: bool = True) -> list[asyncio.Task]:
+    """Seed 1-minute closes from Coinbase history, then start both live feeds.
+
+    Live BRTI closes keep appending to state.minute_closes (max 60), so the oldest
+    historical closes roll off and volatility keeps adjusting.
+    """
+    if seed_history:
+        loaded = await asyncio.to_thread(seed_minute_closes, state)
+        print(f"[startup] loaded {loaded} one-minute closes from Coinbase")
     return [asyncio.create_task(run_coinbase(state)), asyncio.create_task(run_kalshi_brti(state))]
 
 
