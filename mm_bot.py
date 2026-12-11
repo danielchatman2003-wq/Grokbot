@@ -75,7 +75,8 @@ class MarketMaker(OBIBot):
                  inv_skew: float, stop_s: float, requote_s: float, group_limit: int, band: int, horizon: int,
                  max_disagree: float, center_mode: str, min_edge: float, toxic_usd: float,
                  obi_pull: float, toxic_cooldown: float, fill_cooldown: float, kalshi_toxic: float,
-                 fair_tau: float, exit_edge: float):
+                 fair_tau: float, exit_edge: float, trend_window: float, trend_cents: float,
+                 trend_usd: float):
         super().__init__(live, 1.0, size, max_inv, band, horizon, 0.0)
         self.size, self.half_spread, self.pull_edge = size, half_spread, pull_edge
         self.max_inv, self.inv_skew, self.stop_s, self.requote_s = max_inv, inv_skew, stop_s, requote_s
@@ -93,11 +94,13 @@ class MarketMaker(OBIBot):
         self.max_disagree = max_disagree
         self.min_edge, self.toxic_usd, self.obi_pull, self.toxic_cooldown = min_edge, toxic_usd, obi_pull, toxic_cooldown
         self.cb_hist: deque = deque(maxlen=400)
-        self.mid_hist: deque = deque(maxlen=400)
+        self.mid_hist: deque = deque(maxlen=4000)  # ~30s+ of mid changes for the trend filter
         self.fair_ema: float | None = None
         self.fair_ema_t = 0.0
         self.fair_ema_ticker: str | None = None
         self.fair_tau, self.exit_edge = fair_tau, exit_edge
+        self.trend_window, self.trend_cents, self.trend_usd = trend_window, trend_cents, trend_usd
+        self.last_trend = (0.0, 0.0)
         self.side_pull = {"bid": pull_edge, "ask": pull_edge}
         self.fill_cooldown, self.kalshi_toxic = fill_cooldown, kalshi_toxic
         self.block_until = {"bid": 0.0, "ask": 0.0}
@@ -199,6 +202,18 @@ class MarketMaker(OBIBot):
             bid = None
         if now < self.block_until["ask"]:
             ask = None
+        # Trend filter: only provide liquidity on the side the market is moving TOWARD.
+        # Slow grinds slip past the fast toxic pulls (paper run: bought YES at 42c, it slid to 28c
+        # over minutes). The exit side stays allowed so a wrong-way position can still be closed.
+        k_trend = self.kalshi_mid_move(self.trend_window)
+        b_trend = self.btc_gap_move(self.trend_window)
+        self.last_trend = (k_trend, b_trend)
+        falling = k_trend <= -self.trend_cents or b_trend <= -self.trend_usd
+        rising = k_trend >= self.trend_cents or b_trend >= self.trend_usd
+        if falling and not self.inv <= -1:
+            bid = None   # don't buy YES into a falling market (unless it closes a short)
+        if rising and not self.inv >= 1:
+            ask = None   # don't sell YES into a rising market (unless it closes a long)
         if bid is None:
             bid = -1.0  # sentinel: no quote (checked below)
         if ask is None:
@@ -214,16 +229,27 @@ class MarketMaker(OBIBot):
         room = self.max_inv - self.inv if side == "bid" else self.max_inv + self.inv
         return max(0, min(self.size, int(math.floor(room + 1e-6))))
 
-    def kalshi_mid_move(self) -> float:
-        """Kalshi mid change over the last ~2 seconds."""
+    def kalshi_mid_move(self, window: float = 2.0) -> float:
+        """Kalshi mid change over the last `window` seconds."""
         h = self.mid_hist
         if len(h) < 2:
             return 0.0
         now_t, now_m = h[-1]
         for t, mid in reversed(h):
-            if now_t - t >= 2.0:
+            if now_t - t >= window:
                 return now_m - mid
         return now_m - h[0][1]
+
+    def btc_gap_move(self, window: float = 30.0) -> float:
+        """Change in BRTI's distance from K over the last `window` seconds ($)."""
+        mom = self.momentum
+        if mom is None:
+            return 0.0
+        s = mom.series["brti"]
+        if not s.dist:
+            return 0.0
+        past = s.at_or_before(int(time.time() * 1000 - window * 1000))
+        return 0.0 if past is None else s.dist[-1] - past
 
     def cb_move_1s(self) -> float:
         """Coinbase price change over roughly the last second."""
@@ -508,7 +534,8 @@ class MarketMaker(OBIBot):
             best_ask = round(1 - max(self.no_bids), 4) if self.no_bids else None
             drift, _ = self.signal()
             print(f"[mm] {self._t()} {self.ticker} | fair {fair:.3f} (OBI drift ${drift:+.2f}) | "
-                  f"book {best_bid} / {best_ask} | our {b.price} / {a.price} | inv {self.inv:+g} | "
+                  f"book {best_bid} / {best_ask} | our {b.price} / {a.price} | trend Kalshi "
+                  f"{100 * self.last_trend[0]:+.1f}c BTC ${self.last_trend[1]:+.0f} | inv {self.inv:+g} | "
                   f"mtm {self.cash + self.inv * fair:+.3f} | {self.stats}")
             fills = [f for f in self.fills if len(f["markouts"]) == len(MARKOUT_S)]
             if fills:
@@ -565,6 +592,11 @@ if __name__ == "__main__":
     ap.add_argument("--fair-tau", type=float, default=1.0, help="seconds of smoothing on fair value for quoting")
     ap.add_argument("--exit-edge", type=float, default=0.0,
                     help="edge required on the side that reduces inventory (0 = exit at fair value), $")
+    ap.add_argument("--trend-window", type=float, default=30.0, help="seconds to measure the trend over")
+    ap.add_argument("--trend-cents", type=float, default=0.02,
+                    help="Kalshi mid move over the window that counts as a trend, $")
+    ap.add_argument("--trend-usd", type=float, default=15.0,
+                    help="BTC distance-to-K move over the window that counts as a trend, $")
     ap.add_argument("--band", type=int, default=25)
     ap.add_argument("--horizon", type=int, default=5)
     ap.add_argument("--seconds", type=float, default=None)
@@ -572,5 +604,5 @@ if __name__ == "__main__":
     mm = MarketMaker(a.live, a.size, a.half_spread, a.pull_edge, a.max_inv, a.inv_skew, a.stop_s,
                      a.requote_s, a.group_limit, a.band, a.horizon, a.max_disagree, a.center,
                      a.min_edge, a.toxic_usd, a.obi_pull, a.toxic_cooldown, a.fill_cooldown, a.kalshi_toxic,
-                     a.fair_tau, a.exit_edge)
+                     a.fair_tau, a.exit_edge, a.trend_window, a.trend_cents, a.trend_usd)
     asyncio.run(mm.run(a.seconds))
