@@ -23,8 +23,10 @@ each fill vs our fill price) show whether we're earning the spread or getting pi
 """
 import argparse
 import asyncio
+import csv
 import json
 import math
+import os
 import time
 from collections import deque
 from datetime import datetime
@@ -36,6 +38,9 @@ from obi_bot import MIN_SAMPLES, OBIBot
 from price_feeds import KALSHI_WS_PATH, KALSHI_WS_URL
 
 MARKOUT_S = (1, 5, 30)
+FILLS_CSV = os.path.join(os.path.dirname(__file__), "analysis", "output", "mm_fills.csv")
+FILLS_COLS = ["t", "ticker", "mode", "side", "price", "count", "fair", "mid", "inv_after",
+              "markout_1s", "markout_5s", "markout_30s"]
 MAX_FEED_AGE_S = 2.0
 
 
@@ -337,7 +342,7 @@ class MarketMaker(OBIBot):
         mid = self.last_mid if self.last_mid is not None else float("nan")
         f = {"t": time.time(), "ticker": self.ticker, "side": side, "price": price, "count": count,
              "fair": fair, "mid": mid, "edge": sign * (fair - price), "edge_mid": sign * (mid - price),
-             "markouts": {}}
+             "markouts": {}, "inv_after": self.inv}
         self.fills.append(f)
         self.pending_markouts.append(f)
         print(f"[mm] {self._t()} FILL ({source}) {'BOUGHT' if side == 'bid' else 'SOLD'} {count:g} YES @ "
@@ -448,6 +453,20 @@ class MarketMaker(OBIBot):
                     done.append(f)
             for f in done:
                 self.pending_markouts.remove(f)
+                self.log_fill(f)
+
+    def log_fill(self, f: dict) -> None:
+        """Append a finished fill (with its markouts) to analysis/output/mm_fills.csv."""
+        os.makedirs(os.path.dirname(FILLS_CSV), exist_ok=True)
+        new = not os.path.exists(FILLS_CSV)
+        with open(FILLS_CSV, "a", newline="") as fh:
+            w = csv.writer(fh)
+            if new:
+                w.writerow(FILLS_COLS)
+            mk = f["markouts"]
+            w.writerow([f"{f['t']:.3f}", f["ticker"], "live" if self.live else "paper", f["side"],
+                        f["price"], f["count"], round(f["fair"], 4), round(f["mid"], 4), f["inv_after"],
+                        *[round(mk[h], 4) if h in mk else "" for h in MARKOUT_S]])
 
     def report_market(self, ticker: str) -> None:
         mine = [f for f in self.fills if f["ticker"] == ticker]
