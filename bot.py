@@ -141,6 +141,8 @@ class Bot:
         st = self.state
         price = st.estimated_brti()
         roll = st.rolling_avg_live()
+        if self.center_mode == "live" and roll is None:
+            roll = price  # live centre doesn't need the 60s warm-up
         if price is None or roll is None or not self.yes_bids or not self.no_bids:
             return None
         if use_signal:

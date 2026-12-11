@@ -74,7 +74,8 @@ class MarketMaker(OBIBot):
     def __init__(self, live: bool, size: int, half_spread: float, pull_edge: float, max_inv: int,
                  inv_skew: float, stop_s: float, requote_s: float, group_limit: int, band: int, horizon: int,
                  max_disagree: float, center_mode: str, min_edge: float, toxic_usd: float,
-                 obi_pull: float, toxic_cooldown: float, fill_cooldown: float, kalshi_toxic: float):
+                 obi_pull: float, toxic_cooldown: float, fill_cooldown: float, kalshi_toxic: float,
+                 fair_tau: float, exit_edge: float):
         super().__init__(live, 1.0, size, max_inv, band, horizon, 0.0)
         self.size, self.half_spread, self.pull_edge = size, half_spread, pull_edge
         self.max_inv, self.inv_skew, self.stop_s, self.requote_s = max_inv, inv_skew, stop_s, requote_s
@@ -93,6 +94,11 @@ class MarketMaker(OBIBot):
         self.min_edge, self.toxic_usd, self.obi_pull, self.toxic_cooldown = min_edge, toxic_usd, obi_pull, toxic_cooldown
         self.cb_hist: deque = deque(maxlen=400)
         self.mid_hist: deque = deque(maxlen=400)
+        self.fair_ema: float | None = None
+        self.fair_ema_t = 0.0
+        self.fair_ema_ticker: str | None = None
+        self.fair_tau, self.exit_edge = fair_tau, exit_edge
+        self.side_pull = {"bid": pull_edge, "ask": pull_edge}
         self.fill_cooldown, self.kalshi_toxic = fill_cooldown, kalshi_toxic
         self.block_until = {"bid": 0.0, "ask": 0.0}
         self.center_mode = center_mode
@@ -133,7 +139,17 @@ class MarketMaker(OBIBot):
         res = self.model_fair()
         if res is None:
             return None, None, None, float("nan")
-        fair, _, seconds_left = res
+        raw_fair, _, seconds_left = res
+        # Smooth fair over ~fair_tau seconds for quote placement: raw fair jumps 2-3c a second
+        # and caused quote/pull churn. Fast danger is handled by the toxic-flow pulls below.
+        now_m = time.monotonic()
+        if self.fair_ema is None or self.fair_ema_ticker != self.ticker:
+            self.fair_ema, self.fair_ema_ticker = raw_fair, self.ticker
+        else:
+            a = 1 - math.exp(-(now_m - self.fair_ema_t) / self.fair_tau)
+            self.fair_ema += a * (raw_fair - self.fair_ema)
+        self.fair_ema_t = now_m
+        fair = self.fair_ema
         self.last_fair = fair
         if seconds_left < self.stop_s or not (0.03 < fair < 0.97):
             return None, None, None, fair
@@ -151,14 +167,22 @@ class MarketMaker(OBIBot):
         # (or 1 tick better) and only when that price still has `min_edge` vs fair after skew.
         center = fair - self.inv_skew * self.inv
         bid = ask = None
+        # Required edge per side. The side that REDUCES inventory only needs to be at fair value
+        # (exit_edge, default 0): holding risk is worse than giving up the spread. Paper run: held
+        # 1 YES bought at 42c all the way down to 28c because the exit quote still wanted +1c.
+        bid_need = self.exit_edge if self.inv <= -1 else self.min_edge
+        ask_need = self.exit_edge if self.inv >= 1 else self.min_edge
+        bid_pull = min(self.pull_edge, bid_need)
+        ask_pull = min(self.pull_edge, ask_need)
+        self.side_pull = {"bid": bid_pull, "ask": ask_pull}
         for cand in (best_yes_bid + tick_size(best_yes_bid), best_yes_bid):  # improve first, else join
             cand = round(cand, 4)
-            if 0 < cand < best_yes_ask and center - cand >= self.min_edge and fair - cand >= self.pull_edge:
+            if 0 < cand < best_yes_ask and center - cand >= bid_need and fair - cand >= bid_pull:
                 bid = cand
                 break
         for cand in (best_yes_ask - tick_size(best_yes_ask), best_yes_ask):
             cand = round(cand, 4)
-            if best_yes_bid < cand < 1 and cand - center >= self.min_edge and cand - fair >= self.pull_edge:
+            if best_yes_bid < cand < 1 and cand - center >= ask_need and cand - fair >= ask_pull:
                 ask = cand
                 break
         # Toxic flow: Coinbase moving fast, or the Coinbase book leaning hard, against a side -> step away
@@ -223,7 +247,7 @@ class MarketMaker(OBIBot):
             if q.order_id is not None:
                 # edge left on the resting quote, judged against fair value right now
                 edge = (fair - q.price) if side == "bid" else (q.price - fair)
-                unsafe = target is None or math.isnan(fair) or edge < self.pull_edge
+                unsafe = target is None or math.isnan(fair) or edge < self.side_pull.get(side, self.pull_edge)
                 if unsafe:
                     self.stats["pulls"] += 1
                     self.launch(self.do_cancel(side, t_recv_ns), side)
@@ -538,11 +562,15 @@ if __name__ == "__main__":
     ap.add_argument("--fill-cooldown", type=float, default=3.0, help="seconds off a side after it gets filled")
     ap.add_argument("--kalshi-toxic", type=float, default=0.015,
                     help="pull the side Kalshi's mid is moving against if it moves this much in 2s, $")
+    ap.add_argument("--fair-tau", type=float, default=1.0, help="seconds of smoothing on fair value for quoting")
+    ap.add_argument("--exit-edge", type=float, default=0.0,
+                    help="edge required on the side that reduces inventory (0 = exit at fair value), $")
     ap.add_argument("--band", type=int, default=25)
     ap.add_argument("--horizon", type=int, default=5)
     ap.add_argument("--seconds", type=float, default=None)
     a = ap.parse_args()
     mm = MarketMaker(a.live, a.size, a.half_spread, a.pull_edge, a.max_inv, a.inv_skew, a.stop_s,
                      a.requote_s, a.group_limit, a.band, a.horizon, a.max_disagree, a.center,
-                     a.min_edge, a.toxic_usd, a.obi_pull, a.toxic_cooldown, a.fill_cooldown, a.kalshi_toxic)
+                     a.min_edge, a.toxic_usd, a.obi_pull, a.toxic_cooldown, a.fill_cooldown, a.kalshi_toxic,
+                     a.fair_tau, a.exit_edge)
     asyncio.run(mm.run(a.seconds))
