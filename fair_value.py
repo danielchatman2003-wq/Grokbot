@@ -85,6 +85,22 @@ def rolling_avg_fair_yes(
     return min(max(p, 0.01), 0.99)
 
 
+# Kalshi's market-implied vol / our measured vol, by seconds left (288 settled markets,
+# Dec 8-11 2026). The market expects bigger moves early and smaller ones near the close;
+# applying this cut our model's error most in the last 1-5 minutes.
+VOL_TIME_POINTS = ((60, 0.73), (210, 0.87), (450, 1.04), (750, 1.17), (900, 1.17))
+
+
+def vol_time_factor(seconds_left: float) -> float:
+    pts = VOL_TIME_POINTS
+    if seconds_left <= pts[0][0]:
+        return pts[0][1]
+    for (t0, f0), (t1, f1) in zip(pts, pts[1:]):
+        if seconds_left <= t1:
+            return f0 + (f1 - f0) * (seconds_left - t0) / (t1 - t0)
+    return pts[-1][1]
+
+
 def calculate_vol_from_prices(prices: list[float]) -> float:
     """
     prices = list of recent 1-minute closes (newest last)

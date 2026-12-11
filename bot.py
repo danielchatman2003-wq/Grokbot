@@ -20,7 +20,7 @@ from datetime import datetime
 
 import websockets
 
-from fair_value import calculate_vol_from_prices, fee, rolling_avg_fair_yes
+from fair_value import calculate_vol_from_prices, fee, rolling_avg_fair_yes, vol_time_factor
 from momentum import StrikeMomentum, format_snapshot
 from kalshi_client import KalshiREST, filled_count, signed_headers
 from price_feeds import KALSHI_WS_PATH, KALSHI_WS_URL, PriceState, start_feeds
@@ -29,11 +29,17 @@ VOL_REFRESH_S = 5.0
 MAX_FEED_AGE_S = 2.0       # skip trading if BRTI is older than this
 MIN_ORDER_GAP_S = 0.25     # guard against firing a burst of orders on consecutive ticks
 MIN_SECONDS_LEFT = 2.0     # don't trade in the final seconds
+CLOSER_WINDOW_S = (55.0, 65.0)  # closer entry: around the start of the 60s settlement window
 
 
 class Bot:
-    def __init__(self, live: bool, edge: float, count: int, max_pos: int):
+    def __init__(self, live: bool, edge: float, count: int, max_pos: int, closer: bool = False,
+                 closer_only: bool = False, closer_dist: float = 25.0, closer_max_price: float = 0.97):
         self.live, self.edge_min, self.count, self.max_pos = live, edge, count, max_pos
+        # closer: buy the favourite as the settlement averaging window opens (see CLOSER_WINDOW_S)
+        self.closer, self.closer_only = closer or closer_only, closer_only
+        self.closer_dist, self.closer_max_price = closer_dist, closer_max_price
+        self.closer_done: set[str] = set()
         self.state = PriceState()
         self.rest = KalshiREST()
         self.vol = 8.0
@@ -71,6 +77,10 @@ class Bot:
         st = self.state
         if st.age("brti") > MAX_FEED_AGE_S:
             return
+        if self.closer and self.closer_check(source, t_recv_ns):
+            return
+        if self.closer_only:
+            return
         res = self.model_fair()
         if res is None:
             return
@@ -95,6 +105,35 @@ class Bot:
 
         self.send(side, ask, edge, fair, roll, seconds_left, source, t_recv_ns)
 
+    def closer_check(self, source: str, t_recv_ns: int) -> bool:
+        """Final-minute favourite: as the 60s settlement window opens, if BTC is at least
+        `closer_dist` from K, buy the side that's ahead at up to `closer_max_price`, once per market.
+
+        Backtest (288 markets, entering at exactly 60s left, |gap| >= $25, price <= 97c):
+        36 trades, 100% won, +6.0c avg. Entering earlier (60-180s) lost money.
+        """
+        if self.ticker in self.closer_done or not self.yes_bids or not self.no_bids:
+            return False
+        seconds_left = (self.close_ms - time.time() * 1000) / 1000
+        lo, hi = CLOSER_WINDOW_S
+        if not (lo <= seconds_left <= hi):
+            return False
+        price = self.state.estimated_brti()
+        if price is None:
+            return False
+        dist = price - self.strike
+        if abs(dist) < self.closer_dist:
+            return False
+        side = "yes" if dist > 0 else "no"
+        ask = round(1 - max(self.no_bids), 4) if side == "yes" else round(1 - max(self.yes_bids), 4)
+        if not (0.5 <= ask <= self.closer_max_price):
+            return False
+        self.closer_done.add(self.ticker)
+        fair_guess = 1.0
+        self.send(side, ask, fair_guess - ask - fee(ask), fair_guess, price, seconds_left,
+                  f"CLOSER gap ${dist:+.0f}", t_recv_ns)
+        return True
+
     def model_fair(self, use_signal: bool = True) -> tuple[float, float, float] | None:
         """(fair YES, centre price used, seconds left), or None if inputs aren't ready."""
         st = self.state
@@ -116,7 +155,8 @@ class Bot:
             start = self.close_ms - 60_000
             window = [p for t, p in st.brti_1s if start <= t < self.close_ms]
         center = roll if self.center_mode == "rolling" else price
-        fair = rolling_avg_fair_yes(center, price, self.strike, seconds_left, self.vol, window)
+        vol = self.vol * vol_time_factor(seconds_left)
+        fair = rolling_avg_fair_yes(center, price, self.strike, seconds_left, vol, window)
         return fair, center, seconds_left
 
     def extra_tasks(self) -> list:
@@ -272,6 +312,11 @@ if __name__ == "__main__":
     ap.add_argument("--edge", type=float, default=0.05, help="min edge after fees, in dollars per contract")
     ap.add_argument("--count", type=int, default=1, help="contracts per order")
     ap.add_argument("--max-pos", type=int, default=5, help="max contracts bought per market")
+    ap.add_argument("--closer", action="store_true", help="also run the final-minute favourite strategy")
+    ap.add_argument("--closer-only", action="store_true", help="run ONLY the closer (no other taking)")
+    ap.add_argument("--closer-dist", type=float, default=25.0, help="closer: min $ gap from K")
+    ap.add_argument("--closer-max-price", type=float, default=0.97, help="closer: max price to pay")
     ap.add_argument("--seconds", type=float, default=None, help="stop after N seconds")
     a = ap.parse_args()
-    asyncio.run(Bot(a.live, a.edge, a.count, a.max_pos).run(a.seconds))
+    asyncio.run(Bot(a.live, a.edge, a.count, a.max_pos, a.closer, a.closer_only, a.closer_dist,
+                    a.closer_max_price).run(a.seconds))
