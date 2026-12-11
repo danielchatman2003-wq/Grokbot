@@ -7,6 +7,7 @@ import asyncio
 import json
 import time
 from collections import deque
+from twap import RollingTWAP
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -40,6 +41,9 @@ class PriceState:
     # 1-minute BRTI closes (newest last), for calculate_vol_from_prices
     minute_closes: deque = field(default_factory=lambda: deque(maxlen=60))
     _cur_minute: int | None = None
+    # rolling 60s TWAPs, updated on every tick (settlement is a 60s TWAP of BRTI)
+    cb_twap: RollingTWAP = field(default_factory=lambda: RollingTWAP(60))
+    brti_twap: RollingTWAP = field(default_factory=lambda: RollingTWAP(60))
 
     def _record_brti(self, price: float, source_ts_ms: int) -> None:
         minute = source_ts_ms // 60_000
@@ -48,6 +52,7 @@ class PriceState:
         self._cur_minute = minute
         self.brti_price = price
         self.brti_ts = time.time()
+        self.brti_twap.update(price, self.brti_ts)
         self.coinbase_at_brti = self.coinbase_price
 
     def _record_1s(self, time_ms: int, price: float) -> None:
@@ -91,6 +96,7 @@ async def run_coinbase(state: PriceState, on_price: OnPrice = None) -> None:
                     if m.get("type") in ("match", "last_match"):
                         state.coinbase_price = float(m["price"])
                         state.coinbase_ts = time.time()
+                        state.cb_twap.update(state.coinbase_price, state.coinbase_ts)
                         if on_price:
                             on_price("coinbase", t_recv)
         except Exception as e:
