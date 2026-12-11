@@ -58,6 +58,14 @@ class KalshiREST:
         markets = [m for m in data.get("markets", []) if m.get("floor_strike") is not None]
         return min(markets, key=lambda m: m["close_time"]) if markets else None
 
+    def market_position(self, ticker: str) -> float:
+        """Net contracts held in this market: + = YES, - = NO (0 if none)."""
+        d = self._get("/portfolio/positions", {"ticker": ticker})
+        for p in d.get("market_positions", []):
+            if p.get("ticker") == ticker:
+                return float(p.get("position_fp") or 0)
+        return 0.0
+
     def place_ioc(self, ticker: str, side: str, price: float, count: int, exchange_index: int = -1) -> dict:
         """Buy `count` contracts of `side` ('yes'/'no') at up to `price` dollars, immediate-or-cancel.
 

@@ -39,6 +39,7 @@ from price_feeds import KALSHI_WS_PATH, KALSHI_WS_URL
 
 MARKOUT_S = (1, 5, 30)
 FILLS_CSV = os.path.join(os.path.dirname(__file__), "analysis", "output", "mm_fills.csv")
+PAPER_STATE = os.path.join(os.path.dirname(__file__), "analysis", "output", "mm_paper_state.json")
 FILLS_COLS = ["t", "ticker", "mode", "side", "price", "count", "fair", "mid", "inv_after",
               "markout_1s", "markout_5s", "markout_30s"]
 MAX_FEED_AGE_S = 2.0
@@ -389,6 +390,22 @@ class MarketMaker(OBIBot):
 
     async def start_market(self) -> None:
         await self.cancel_everything("new market")
+        # Pick up any position we already hold in this market (after a restart or crash).
+        # Before this, a restart reset inventory to 0 and orphaned a paper YES bought at 42c.
+        try:
+            if self.live:
+                held = await asyncio.to_thread(self.rest.market_position, self.ticker)
+                self.inv, self.cash = held, 0.0
+            else:
+                st = self.load_paper_state().get(self.ticker, {})
+                self.inv, self.cash = float(st.get("inv", 0.0)), float(st.get("cash", 0.0))
+            if self.inv:
+                print(f"[mm] resuming {self.ticker} holding {self.inv:+g} "
+                      f"({'YES' if self.inv > 0 else 'NO'}) - managing it, not starting flat")
+        except Exception as e:
+            self.halted = True
+            print(f"[mm] couldn't load position for {self.ticker}: {e!r}. Halted for this market "
+                  f"rather than trade blind.")
         if self.live and self.ticker:
             r = await self.api.create_order_group(self.group_limit, self.exchange_index)
             self.group_id = r.get("order_group_id")
@@ -409,6 +426,8 @@ class MarketMaker(OBIBot):
              "markouts": {}, "inv_after": self.inv}
         self.fills.append(f)
         self.pending_markouts.append(f)
+        if not self.live:
+            self.save_paper_state()
         what = f"BUY {count:g} YES @ {price:.3f}" if side == "bid" else f"BUY {count:g} NO @ {1 - price:.3f}"
         print(f"[mm] {self._t()} FILL ({source}) {what} | fair YES {fair:.3f} ({100 * f['edge']:+.1f}c) | "
               f"Kalshi mid YES {mid:.3f} ({100 * f['edge_mid']:+.1f}c) | net position "
@@ -519,6 +538,19 @@ class MarketMaker(OBIBot):
             for f in done:
                 self.pending_markouts.remove(f)
                 self.log_fill(f)
+
+    @staticmethod
+    def load_paper_state() -> dict:
+        try:
+            return json.load(open(PAPER_STATE))
+        except (OSError, ValueError):
+            return {}
+
+    def save_paper_state(self) -> None:
+        st = self.load_paper_state()
+        st[self.ticker] = {"inv": self.inv, "cash": self.cash}
+        os.makedirs(os.path.dirname(PAPER_STATE), exist_ok=True)
+        json.dump(st, open(PAPER_STATE, "w"))
 
     def log_fill(self, f: dict) -> None:
         """Append a finished fill (with its markouts) to analysis/output/mm_fills.csv."""
