@@ -3,9 +3,9 @@
 Every second:
   fair P(YES) from CF Benchmarks BRTI (distance to K / vol scaled to time left, as brti_feeds.py)
   reservation r = fair - INV_SKEW * position (position read from Kalshi: + YES / - NO)
-  FRONT OF THE QUEUE ONLY: bid one tick ABOVE Kalshi's best bid (a new best price, so we are first
-  in line), only when the spread is wider than one tick and value - our price >= MIN_EDGE.
-  If our order already is the best bid we keep it. If the spread is one tick we do not quote.
+  Collect the 1c spread: rest a YES bid and a NO bid (= YES ask) at the best prices, on every side
+  where our value >= our price (both sides whenever fair is inside the spread). If the spread is
+  wider than one tick we step one tick in front; if our order is already the best bid we keep it.
   post-only, 1 contract each; an order is cancelled and re-posted whenever its target changes.
 No quoting with fair outside 3-97c, with no vol yet, or in the last STOP_S seconds. Positions are
 held to settlement. On exit (market close or Ctrl-C) every resting order is cancelled.
@@ -24,7 +24,7 @@ import aiohttp
 from brti_feeds import BRTI, NORM, iso_ts, remaining_sigma, run_brti
 from kalshi_client import API_PREFIX, REST_BASE, KalshiREST, signed_headers
 
-MIN_EDGE = 0.01
+MIN_EDGE = 0.0          # quote a side whenever our value is at least our bid: both sides when fair is inside the spread
 INV_SKEW = 0.01
 MAX_INV = 5                     # same as paper_mm.py
 STOP_S = 30
@@ -144,11 +144,11 @@ async def main(ticker: str) -> None:
                     room = pos < MAX_INV if s == "YES" else pos > -MAX_INV
                     mine = resting[s][1] if resting[s] else None
                     if mine is not None and abs(mine - bid) < 1e-9:
-                        px = bid                     # we ARE the best bid (front of queue): stay
+                        px = bid                     # we are at the best bid: keep our place in line
+                    elif round(bid + tick(bid), 4) < ask - 1e-9:
+                        px = round(bid + tick(bid), 4)   # spread wider than a tick: step to the front
                     else:
-                        px = round(bid + tick(bid), 4)   # step ahead of everyone: front of the queue
-                        if px >= ask - 1e-9:
-                            continue                 # spread is one tick: no way to the front, don't quote
+                        px = bid                     # one-tick spread: join the best bid on both sides to earn it
                     if room and val - px >= MIN_EDGE:
                         want[s] = px
 
@@ -177,14 +177,20 @@ async def main(ticker: str) -> None:
                        and book["yes_ask"] is not None and book["yes_ask"] - book["yes_bid"] <= tick(book["yes_bid"]) + 1e-9 else "")
                 print(f"[live] {now_s()} STATUS {left:.0f}s left | fair YES {f(fair)} | book YES {f(book and book['yes_bid'])}/"
                       f"{f(book and book['yes_ask'])} | our orders: {rs} | position {pos:+g} | "
-                      f"balance ${float(rest.balance()):.2f}" + (f" | {why}" if why and not any(resting.values()) else ""), flush=True)
+                      f"start balance ${start_bal:.2f}" + (f" | {why}" if why and not any(resting.values()) else ""), flush=True)
             await asyncio.sleep(1)
     finally:
         r1 = await od.cancel_all()
         print(f"[live] {now_s()} final cancel-all http {r1.get('_http_status')}", flush=True)
         await od.session.close()
         feed.cancel()
-        print(f"[live] {now_s()} done. position {rest.position(ticker):+g} | balance ${float(rest.balance()):.2f} (start ${start_bal:.2f}); held positions settle at the close", flush=True)
+        for _ in range(5):
+            try:
+                print(f"[live] {now_s()} done. position {rest.position(ticker):+g} | balance ${float(rest.balance()):.2f} (start ${start_bal:.2f}); held positions settle at the close", flush=True)
+                break
+            except Exception as e:
+                print(f"[live] final check failed: {e!r}; retrying", flush=True)
+                await asyncio.sleep(2)
 
 
 if __name__ == "__main__":
