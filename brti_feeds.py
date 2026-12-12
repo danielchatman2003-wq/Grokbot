@@ -37,6 +37,45 @@ def iso_ts(s: str) -> float:
     return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 
 
+class Avg60:
+    """Our own 60-second BRTI average, built from the one-per-second prints (whole-second
+    timestamps), the same prints Kalshi averages and settles on.
+
+    avg_before(t_ms): average of the prints with time in [t_ms - 60 s, t_ms), i.e. the 60 prints
+        before t_ms. At t_ms = the newest print's time this is exactly Kalshi's avg_60s_data; at
+        t_ms = the market's close it is the settlement value; at t_ms = the open it is K.
+    settlement(close_ms, live): projection of the settlement value: the prints already inside the
+        settlement window [close - 60 s, close) are locked in; each second still to come is filled
+        with the live price.
+    """
+
+    WINDOW_MS = 60_000
+
+    def __init__(self):
+        self.prints: dict[int, float] = {}        # time_ms (whole second) -> BRTI
+
+    def add(self, time_ms: int, value: float) -> None:
+        if time_ms % 1000:
+            return                                # only the one-per-second prints count
+        self.prints[time_ms] = value
+        if len(self.prints) > 400:                # keep ~6 minutes
+            for t in sorted(self.prints)[:-300]:
+                del self.prints[t]
+
+    def window(self, end_ms: int) -> list[float]:
+        return [v for t, v in self.prints.items() if end_ms - self.WINDOW_MS <= t < end_ms]
+
+    def avg_before(self, end_ms: int) -> tuple[float | None, int]:
+        w = self.window(end_ms)
+        return (sum(w) / len(w), len(w)) if w else (None, 0)
+
+    def settlement(self, close_ms: int, live: float) -> tuple[float, int]:
+        """(projected settlement average, prints already locked in out of 60)"""
+        start = close_ms - self.WINDOW_MS
+        known = [v for t, v in self.prints.items() if start <= t < close_ms]
+        return (sum(known) + (60 - len(known)) * live) / 60, len(known)
+
+
 class BRTI:
     def __init__(self):
         self.v5 = None; self.v5_ts = 0.0          # 5 Hz raw value, local receive time
@@ -45,19 +84,28 @@ class BRTI:
         self.avg_window = (0, 0)
         self.n5 = self.n1 = 0
         self.connected_at = 0.0
+        self.mine = Avg60()                       # our own 60 s average
+        self.max_diff = 0.0                       # worst |ours - Kalshi's| seen with full windows
+        self.checks = 0
 
     def on_message(self, m: dict) -> None:
         typ, b = m.get("type"), m.get("msg", {})
         if typ == "cfbenchmarks_value_5hz":
             self.v5, self.v5_ts, self.n5 = float(b["value_usd"]), time.time(), self.n5 + 1
+            self.mine.add(int(b["source_ts_ms"]), self.v5)     # whole-second ticks fill gaps
         elif typ == "cfbenchmarks_value":
             d = json.loads(b["data"])
             self.v1, self.v1_time_ms, self.n1 = float(d["value"]), int(d["time"]), self.n1 + 1
+            self.mine.add(self.v1_time_ms, self.v1)
             a = b.get("avg_60s_data") or {}
             if a:
                 self.avg60 = float(a["value"])
                 self.avg_n = int(a["window_size"])
                 self.avg_window = (int(a["window_start_ts_ms"]), int(a["window_end_ts_exclusive"]))
+                ours, n = self.mine.avg_before(self.avg_window[1])
+                if ours is not None and n == self.avg_n == 60:
+                    self.checks += 1
+                    self.max_diff = max(self.max_diff, abs(ours - self.avg60))
         elif typ == "error":
             print(f"[brti] ws error: {m}")
 
@@ -86,11 +134,20 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float) -> None:
                 print(f"=== {market['ticker']} | price to beat {float(market['floor_strike']):,.2f} | closes {market['close_time']} ===")
         if market and brti.v1 is not None:
             K = float(market["floor_strike"])
-            left = iso_ts(market["close_time"]) - time.time()
-            avg = f"{brti.avg60:,.2f} ({brti.avg60 - K:+.2f} vs K) [{brti.avg_n}/60]" if brti.avg60 is not None else "n/a"
-            v5 = f"{brti.v5:,.2f} ({brti.v5 - K:+.2f}, {1000*(time.time()-brti.v5_ts):.0f}ms old)" if brti.v5 else "n/a"
-            print(f"{datetime.utcnow():%H:%M:%S} {left:5.0f}s left | BRTI 5Hz {v5} | 1Hz {brti.v1:,.2f} | "
-                  f"Kalshi 60s avg {avg} | msgs 5Hz {brti.n5} 1Hz {brti.n1}", flush=True)
+            close_ms = int(iso_ts(market["close_time"]) * 1000)
+            left = close_ms / 1000 - time.time()
+            live = brti.v5 if brti.v5 is not None else brti.v1
+            ours, n = brti.mine.avg_before(brti.v1_time_ms + 1)          # 60 prints up to the newest
+            k_avg = f"{brti.avg60:,.2f} [{brti.avg_n}/60]" if brti.avg60 is not None else "n/a"
+            line = (f"{datetime.utcnow():%H:%M:%S} {left:4.0f}s | BRTI {live:,.2f} ({live - K:+.2f} vs K) | "
+                    f"our 60s avg {ours:,.2f} ({ours - K:+.2f}) [{n}/60] | Kalshi's {k_avg}")
+            if left <= 60:
+                proj, locked = brti.mine.settlement(close_ms, live)
+                line += (f" | SETTLE est {proj:,.2f} ({proj - K:+.2f} vs K) locked {locked}/60"
+                         f" -> {'YES' if proj >= K else 'NO'}")
+            if brti.checks:
+                line += f" | check vs Kalshi: {brti.checks} full windows, max diff ${brti.max_diff:.4f}"
+            print(line, flush=True)
         await asyncio.sleep(1)
 
 
