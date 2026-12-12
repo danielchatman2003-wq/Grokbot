@@ -28,7 +28,7 @@ Distance-to-volatility ratio (z), printed every second:
            more than 60 s left:  V * sqrt(T - 40)        (the final minute is averaged)
            final minute (m s):   V * m^1.5 / (60*sqrt(3)) (part of the average is locked in)
   dist   live BRTI - K before the final minute; settlement estimate - K inside it
-  z      dist / sigma;   P(YES) = normal CDF(z)
+  z      dist / sigma;   P(YES) = normal CDF(z);   P(NO) = 1 - P(YES)
 
 Run:  python3 brti_feeds.py            (prints a status line every second; Ctrl-C to stop)
 """
@@ -197,7 +197,7 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float) -> None:
                 if sig > 1e-9:
                     z = dist / sig
                     p = 0.5 * (1 + math.erf(z / math.sqrt(2)))
-                    line += f" | V {V:.2f} ({src}) sigma ${sig:,.2f} dist/vol z {z:+.2f} P(YES) {100*p:.1f}%"
+                    line += f" | V {V:.2f} ({src}) sigma ${sig:,.2f} dist/vol z {z:+.2f} P(YES) {100*p:.1f}% P(NO) {100*(1-p):.1f}%"
             if brti.checks:
                 line += f" | check vs Kalshi: {brti.checks} full windows, max diff ${brti.max_diff:.4f}"
             print(line, flush=True)
