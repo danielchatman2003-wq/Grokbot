@@ -72,8 +72,8 @@ class Avg60:
         if time_ms % 1000:
             return                                # only the one-per-second prints count
         self.prints[time_ms] = value
-        if len(self.prints) > 400:                # keep ~6 minutes
-            for t in sorted(self.prints)[:-300]:
+        if len(self.prints) > 1000:               # keep ~16 minutes (15-minute realized vol)
+            for t in sorted(self.prints)[:-950]:
                 del self.prints[t]
 
     def window(self, end_ms: int) -> list[float]:
@@ -88,6 +88,20 @@ class Avg60:
         start = close_ms - self.WINDOW_MS
         known = [v for t, v in self.prints.items() if start <= t < close_ms]
         return (sum(known) + (60 - len(known)) * live) / 60, len(known)
+
+    def required_avg(self, close_ms: int, K: float) -> tuple[float | None, int]:
+        """What the prints still to come in the settlement window must average for the 60 s mean
+        to land exactly on K: (60*K - sum(locked prints)) / seconds remaining. (None, 60) if locked."""
+        start = close_ms - self.WINDOW_MS
+        known = [v for t, v in self.prints.items() if start <= t < close_ms]
+        m = 60 - len(known)
+        return ((60 * K - sum(known)) / m, m) if m > 0 else (None, 0)
+
+    def mean_abs_move(self, lookback_s: int = 300, step_s: int = 15) -> float | None:
+        now = max(self.prints) if self.prints else 0
+        d = [abs(self.prints[t + step_s * 1000] - v) for t, v in self.prints.items()
+             if t >= now - lookback_s * 1000 and t + step_s * 1000 in self.prints]
+        return sum(d) / len(d) if len(d) >= 30 else None
 
     def vol(self, lookback_s: int = 300, step_s: int = 15) -> tuple[float | None, int]:
         """V in $/sqrt(s) from the step_s-second BRTI changes over the last lookback_s seconds
@@ -200,6 +214,65 @@ class MarketView:
         return f"{book} | inv {inv}"
 
 
+NORM = statistics.NormalDist()
+INV_SKEW = 0.01      # reservation price moves 1c per contract held, away from the side you hold
+
+
+def taker_fee(p: float) -> float:
+    return 0.07 * p * (1 - p)
+
+
+def detail(brti, view, K, close_ms, left, live, dist, V, src, sig, z, p, proj, locked) -> list[str]:
+    out = []
+    f = lambda x: "--" if x is None else f"{100*x:.1f}c"
+    # time + vol
+    v15, _ = brti.mine.vol(900)
+    mam = brti.mine.mean_abs_move(300)
+    out.append(f"time left {left:.0f}s | dist {dist:+.2f} | V {V:.2f} ({src})" if V else f"time left {left:.0f}s | dist {dist:+.2f} | V n/a")
+    out.append("realized: V 5m " + (f"{brti.mine.vol(300)[0]:.2f}" if brti.mine.vol(300)[0] else "n/a")
+               + " | V 15m " + (f"{v15:.2f}" if v15 else "n/a")
+               + " | mean |15s move| 5m " + (f"${mam:.2f}" if mam else "n/a")
+               + (f" | sigma to close ${sig:,.2f} | z {z:+.2f}" if sig else ""))
+    # running average / required move
+    if left <= 60:
+        req, m = brti.mine.required_avg(close_ms, K)
+        out.append(f"final window: locked {locked}/60, settle est {proj:,.2f} ({proj - K:+.2f} vs K)"
+                   + (f" | remaining {m} prints must average {req:,.2f} ({req - live:+.2f} vs live) to flip" if req else " | fully locked"))
+    else:
+        out.append(f"required move to flip: {K - live:+.2f} (BRTI must average >= {K:,.2f} over the final minute)")
+    b = view.book
+    if b:
+        ys, ns = b["yes_bid_size"], b["no_bid_size"]
+        imb = (ys - ns) / (ys + ns) if ys + ns else 0
+        out.append(f"book: YES {f(b['yes_bid'])} x{ys:,.0f} / {f(b['yes_ask'])} x{ns:,.0f} | "
+                   f"NO {f(b['no_bid'])} x{ns:,.0f} / {f(b['no_ask'])} x{ys:,.0f} | imbalance {imb:+.2f} (+ = YES bids heavier)")
+        if b["yes_bid"] is not None and b["yes_ask"] is not None:
+            mid = (b["yes_bid"] + b["yes_ask"]) / 2
+            iv = None
+            if sig and V and 0.001 < mid < 0.999 and abs(mid - 0.5) > 0.005:
+                zi = NORM.inv_cdf(mid)
+                if zi * dist > 0:
+                    iv = dist / zi * (V / sig)
+            out.append(f"implied vol (from Kalshi mid {100*mid:.1f}c): " + (f"{iv:.2f} vs realized {V:.2f}" if iv else "n/a (mid near 50c or disagrees on side)"))
+        if p is not None:
+            inv = view.inv or 0
+            r = p - INV_SKEW * inv
+            out.append(("inventory n/a" if view.inv is None else f"inventory {inv:+g} (+YES/-NO)") + f" -> reservation YES {100*r:.1f}c (fair {100*p:.1f}c)")
+            e = []
+            for side, fair, bid, ask in (("YES", r, b["yes_bid"], b["yes_ask"]), ("NO", 1 - r, b["no_bid"], b["no_ask"])):
+                take = fair - ask - taker_fee(ask) if ask is not None else None
+                make = fair - bid if bid is not None else None
+                e.append(f"{side} take {('--' if take is None else f'{100*take:+.1f}c')} / make@bid {('--' if make is None else f'{100*make:+.1f}c')}")
+            best = max([x for x in [
+                (r - b["yes_ask"] - taker_fee(b["yes_ask"])) if b["yes_ask"] is not None else None,
+                (r - b["yes_bid"]) if b["yes_bid"] is not None else None,
+                ((1 - r) - b["no_ask"] - taker_fee(b["no_ask"])) if b["no_ask"] is not None else None,
+                ((1 - r) - b["no_bid"]) if b["no_bid"] is not None else None] if x is not None], default=None)
+            out.append("edge after fees (maker fee 0): " + " | ".join(e)
+                       + (" -> QUOTE" if best is not None and best > 0 else " -> no edge, don't quote"))
+    return out
+
+
 async def status(rest: KalshiREST, brti: BRTI, seconds: float, view: MarketView) -> None:
     market, t_end = None, time.time() + seconds if seconds else float("inf")
     while time.time() < t_end:
@@ -214,28 +287,32 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float, view: MarketView)
             close_ms = int(iso_ts(market["close_time"]) * 1000)
             left = close_ms / 1000 - time.time()
             live = brti.v5 if brti.v5 is not None else brti.v1
+            now = datetime.utcnow()
             ours, n = brti.mine.avg_before(brti.v1_time_ms + 1)          # 60 prints up to the newest
-            k_avg = f"{brti.avg60:,.2f} [{brti.avg_n}/60]" if brti.avg60 is not None else "n/a"
-            line = (f"{datetime.utcnow():%H:%M:%S} {left:4.0f}s | BRTI {live:,.2f} ({live - K:+.2f} vs K) | "
-                    f"our 60s avg {ours:,.2f} ({ours - K:+.2f}) [{n}/60] | Kalshi's {k_avg}")
             dist = live - K
+            line = f"{now:%H:%M:%S} {left:4.0f}s | BRTI {live:,.2f} ({live - K:+.2f} vs K) | 60s avg {ours:,.2f} [{n}/60]"
+            proj = locked = None
             if left <= 60:
                 proj, locked = brti.mine.settlement(close_ms, live)
                 dist = proj - K
-                line += (f" | SETTLE est {proj:,.2f} ({proj - K:+.2f} vs K) locked {locked}/60"
-                         f" -> {'YES' if proj >= K else 'NO'}")
-            v_brti, nv = brti.mine.vol()
-            V, src = (v_brti, "brti") if v_brti is not None and nv >= 100 else (brti.seed_v, "cb seed")
+                line += f" | SETTLE est {proj:,.2f} ({proj - K:+.2f}) locked {locked}/60 -> {'YES' if proj >= K else 'NO'}"
+            v5m, nv = brti.mine.vol(300)
+            V, src = (v5m, "brti 5m") if v5m is not None and nv >= 100 else (brti.seed_v, "cb seed")
+            p = z = sig = None
             if V:
                 sig = remaining_sigma(V, left)
                 if sig > 1e-9:
                     z = dist / sig
-                    p = 0.5 * (1 + math.erf(z / math.sqrt(2)))
-                    line += f" | V {V:.2f} ({src}) sigma ${sig:,.2f} dist/vol z {z:+.2f} P(YES) {100*p:.1f}% P(NO) {100*(1-p):.1f}%"
+                    p = NORM.cdf(z)
+                    line += f" | z {z:+.2f} P(YES) {100*p:.1f}% P(NO) {100*(1-p):.1f}%"
             line += f" | {view.text()}"
-            if brti.checks:
-                line += f" | check vs Kalshi: {brti.checks} full windows, max diff ${brti.max_diff:.4f}"
             print(line, flush=True)
+            # detailed block every minute, and every 10 s inside the final minute
+            key = (now.minute, now.second // 10) if left <= 61 else now.minute
+            if key != getattr(status, "last_detail", None):
+                status.last_detail = key
+                for l in detail(brti, view, K, close_ms, left, live, dist, V, src, sig, z, p, proj, locked):
+                    print("  | " + l, flush=True)
         await asyncio.sleep(1)
 
 
