@@ -25,8 +25,8 @@ from brti_feeds import BRTI, NORM, iso_ts, remaining_sigma, run_brti
 from kalshi_client import API_PREFIX, REST_BASE, KalshiREST, signed_headers
 
 MIN_EDGE = 0.0          # quote a side whenever our value is at least our bid: both sides when fair is inside the spread
-INV_SKEW = 0.01
-MAX_INV = 5                     # same as paper_mm.py
+INV_SKEW = 0.02
+MAX_INV = 2                     # keep inventory small
 STOP_S = 30
 SIZE = 1
 
@@ -135,7 +135,11 @@ async def main(ticker: str) -> None:
                         fair = NORM.cdf(dist / sig)
 
             want = {"YES": None, "NO": None}
-            if fair is not None and left >= STOP_S and 0.03 <= fair <= 0.97 and book:
+            if book and left >= STOP_S and (fair is None or not (0.03 <= fair <= 0.97)) and pos != 0:
+                s, bid = ("NO", book["no_bid"]) if pos > 0 else ("YES", book["yes_bid"])
+                if bid is not None:
+                    want[s] = bid                    # no fair value yet / extreme: still offer to sell inventory
+            elif fair is not None and left >= STOP_S and 0.03 <= fair <= 0.97 and book:
                 r = fair - INV_SKEW * pos
                 for s, val, bid, ask in (("YES", r, book["yes_bid"], book["yes_ask"]),
                                          ("NO", 1 - r, book["no_bid"], book["no_ask"])):
@@ -149,8 +153,9 @@ async def main(ticker: str) -> None:
                         px = round(bid + tick(bid), 4)   # spread wider than a tick: step to the front
                     else:
                         px = bid                     # one-tick spread: join the best bid on both sides to earn it
-                    if room and val - px >= MIN_EDGE:
-                        want[s] = px
+                    exiting = (s == "NO" and pos > 0) or (s == "YES" and pos < 0)
+                    if exiting or (room and val - px >= MIN_EDGE):
+                        want[s] = px                 # always offer to sell down any inventory we hold
 
             for s in ("YES", "NO"):
                 cur = resting[s]
@@ -165,7 +170,7 @@ async def main(ticker: str) -> None:
                     st = o.get("_http_status")
                     if oid and st in (200, 201):
                         resting[s] = (oid, want[s])
-                        print(f"[live] {now_s()} POST {s} bid @ {100*want[s]:.1f}c (fair YES {100*fair:.1f}c, pos {pos:+g}, {left:.0f}s left)", flush=True)
+                        print(f"[live] {now_s()} POST {s} bid @ {100*want[s]:.1f}c (fair YES {("--" if fair is None else f"{100*fair:.1f}c")}, pos {pos:+g}, {left:.0f}s left)", flush=True)
                     else:
                         print(f"[live] {now_s()} post {s} failed http {st}: {json.dumps(o)[:200]}", flush=True)
             mnow = int(time.time() // 60)
