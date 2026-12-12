@@ -5,3 +5,5 @@ key_id
 .env
 __pycache__/
 analysis/output/
+
+data/
