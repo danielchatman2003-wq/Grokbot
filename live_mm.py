@@ -3,8 +3,9 @@
 Every second:
   fair P(YES) from CF Benchmarks BRTI (distance to K / vol scaled to time left, as brti_feeds.py)
   reservation r = fair - INV_SKEW * position (position read from Kalshi: + YES / - NO)
-  YES bid at Kalshi's best YES bid if r - bid >= MIN_EDGE and position < MAX_INV
-  NO  bid at Kalshi's best NO  bid if (1 - r) - bid >= MIN_EDGE and position > -MAX_INV
+  FRONT OF THE QUEUE ONLY: bid one tick ABOVE Kalshi's best bid (a new best price, so we are first
+  in line), only when the spread is wider than one tick and value - our price >= MIN_EDGE.
+  If our order already is the best bid we keep it. If the spread is one tick we do not quote.
   post-only, 1 contract each; an order is cancelled and re-posted whenever its target changes.
 No quoting with fair outside 3-97c, with no vol yet, or in the last STOP_S seconds. Positions are
 held to settlement. On exit (market close or Ctrl-C) every resting order is cancelled.
@@ -28,6 +29,11 @@ INV_SKEW = 0.01
 MAX_INV = 5                     # same as paper_mm.py
 STOP_S = 30
 SIZE = 1
+
+
+def tick(p: float) -> float:
+    """Kalshi price step: 0.1c below 10c and above 90c, 1c in between."""
+    return 0.001 if p < 0.10 - 1e-9 or p >= 0.90 - 1e-9 else 0.01
 
 
 def now_s() -> str:
@@ -131,10 +137,20 @@ async def main(ticker: str) -> None:
             want = {"YES": None, "NO": None}
             if fair is not None and left >= STOP_S and 0.03 <= fair <= 0.97 and book:
                 r = fair - INV_SKEW * pos
-                if book["yes_bid"] is not None and pos < MAX_INV and r - book["yes_bid"] >= MIN_EDGE:
-                    want["YES"] = book["yes_bid"]
-                if book["no_bid"] is not None and pos > -MAX_INV and (1 - r) - book["no_bid"] >= MIN_EDGE:
-                    want["NO"] = book["no_bid"]
+                for s, val, bid, ask in (("YES", r, book["yes_bid"], book["yes_ask"]),
+                                         ("NO", 1 - r, book["no_bid"], book["no_ask"])):
+                    if bid is None or ask is None:
+                        continue
+                    room = pos < MAX_INV if s == "YES" else pos > -MAX_INV
+                    mine = resting[s][1] if resting[s] else None
+                    if mine is not None and abs(mine - bid) < 1e-9:
+                        px = bid                     # we ARE the best bid (front of queue): stay
+                    else:
+                        px = round(bid + tick(bid), 4)   # step ahead of everyone: front of the queue
+                        if px >= ask - 1e-9:
+                            continue                 # spread is one tick: no way to the front, don't quote
+                    if room and val - px >= MIN_EDGE:
+                        want[s] = px
 
             for s in ("YES", "NO"):
                 cur = resting[s]
