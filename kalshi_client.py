@@ -2,6 +2,7 @@
 import base64
 import os
 import time
+from datetime import datetime
 
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
@@ -59,5 +60,8 @@ class KalshiREST:
     def current_btc15_market(self) -> dict | None:
         """The open KXBTC15M market that closes soonest (ticker, floor_strike = price to beat, close_time...)."""
         data = self._get("/markets", {"series_ticker": "KXBTC15M", "status": "open", "limit": 20})
-        markets = [m for m in data.get("markets", []) if m.get("floor_strike") is not None]
+        now = time.time()
+        # Kalshi keeps a market 'open' for a few seconds after its close time: skip those
+        markets = [m for m in data.get("markets", []) if m.get("floor_strike") is not None
+                   and datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp() > now]
         return min(markets, key=lambda m: m["close_time"]) if markets else None

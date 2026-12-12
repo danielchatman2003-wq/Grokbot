@@ -21,13 +21,25 @@ Kalshi WebSocket channels (signed connection, subscribe with index_ids=["BRTI"])
 Settlement (KXBTC15M): YES if the average of the 60 one-second BRTI prints before the close is at
 least the price to beat (floor_strike), which is the same average taken before the open.
 
+Distance-to-volatility ratio (z), printed every second:
+  V      volatility in $/sqrt(second): stdev of the one-second BRTI changes over the last 5 minutes
+         (seeded at startup from the last 60 Coinbase 1-minute closes: stdev / sqrt(60))
+  sigma  how far the settlement average can still move:
+           more than 60 s left:  V * sqrt(T - 40)        (the final minute is averaged)
+           final minute (m s):   V * m^1.5 / (60*sqrt(3)) (part of the average is locked in)
+  dist   live BRTI - K before the final minute; settlement estimate - K inside it
+  z      dist / sigma;   P(YES) = normal CDF(z)
+
 Run:  python3 brti_feeds.py            (prints a status line every second; Ctrl-C to stop)
 """
 import asyncio
 import json
+import math
+import statistics
 import time
 from datetime import datetime
 
+import requests
 import websockets
 
 from kalshi_client import KalshiREST, WS_URL
@@ -75,6 +87,32 @@ class Avg60:
         known = [v for t, v in self.prints.items() if start <= t < close_ms]
         return (sum(known) + (60 - len(known)) * live) / 60, len(known)
 
+    def vol(self, lookback_s: int = 300) -> tuple[float | None, int]:
+        """(stdev of one-second changes over the last lookback_s seconds, number of changes)"""
+        ts = sorted(self.prints)[-(lookback_s + 1):]
+        d = [self.prints[b] - self.prints[a] for a, b in zip(ts, ts[1:]) if b - a == 1000]
+        return (statistics.stdev(d), len(d)) if len(d) >= 30 else (None, len(d))
+
+
+def seed_vol_coinbase() -> float | None:
+    """V from the last 60 Coinbase 1-minute closes: stdev(minute changes) / sqrt(60)."""
+    try:
+        c = requests.get("https://api.exchange.coinbase.com/products/BTC-USD/candles",
+                         params={"granularity": 60}, headers={"User-Agent": "brti-feed"}, timeout=10).json()
+        closes = [x[4] for x in sorted(c)[-61:]]
+        d = [b - a for a, b in zip(closes, closes[1:])]
+        return statistics.stdev(d) / math.sqrt(60)
+    except Exception as e:
+        print(f"[vol] Coinbase seed failed: {e!r}")
+        return None
+
+
+def remaining_sigma(V: float, left: float) -> float:
+    if left > 60:
+        return V * math.sqrt(left - 40)
+    m = max(left, 0.0)
+    return V * m ** 1.5 / (60 * math.sqrt(3))
+
 
 class BRTI:
     def __init__(self):
@@ -87,6 +125,7 @@ class BRTI:
         self.mine = Avg60()                       # our own 60 s average
         self.max_diff = 0.0                       # worst |ours - Kalshi's| seen with full windows
         self.checks = 0
+        self.seed_v = None                        # V from Coinbase candles, until BRTI has 2 min
 
     def on_message(self, m: dict) -> None:
         typ, b = m.get("type"), m.get("msg", {})
@@ -130,7 +169,8 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float) -> None:
     while time.time() < t_end:
         if market is None or time.time() >= iso_ts(market["close_time"]):
             market = await asyncio.to_thread(rest.current_btc15_market)
-            if market:
+            if market and market["ticker"] != getattr(status, "last", None):
+                status.last = market["ticker"]
                 print(f"=== {market['ticker']} | price to beat {float(market['floor_strike']):,.2f} | closes {market['close_time']} ===")
         if market and brti.v1 is not None:
             K = float(market["floor_strike"])
@@ -141,10 +181,20 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float) -> None:
             k_avg = f"{brti.avg60:,.2f} [{brti.avg_n}/60]" if brti.avg60 is not None else "n/a"
             line = (f"{datetime.utcnow():%H:%M:%S} {left:4.0f}s | BRTI {live:,.2f} ({live - K:+.2f} vs K) | "
                     f"our 60s avg {ours:,.2f} ({ours - K:+.2f}) [{n}/60] | Kalshi's {k_avg}")
+            dist = live - K
             if left <= 60:
                 proj, locked = brti.mine.settlement(close_ms, live)
+                dist = proj - K
                 line += (f" | SETTLE est {proj:,.2f} ({proj - K:+.2f} vs K) locked {locked}/60"
                          f" -> {'YES' if proj >= K else 'NO'}")
+            v_brti, nv = brti.mine.vol()
+            V, src = (v_brti, "brti") if v_brti is not None and nv >= 120 else (brti.seed_v, "cb seed")
+            if V:
+                sig = remaining_sigma(V, left)
+                if sig > 1e-9:
+                    z = dist / sig
+                    p = 0.5 * (1 + math.erf(z / math.sqrt(2)))
+                    line += f" | V {V:.2f} ({src}) sigma ${sig:,.2f} dist/vol z {z:+.2f} P(YES) {100*p:.1f}%"
             if brti.checks:
                 line += f" | check vs Kalshi: {brti.checks} full windows, max diff ${brti.max_diff:.4f}"
             print(line, flush=True)
@@ -154,6 +204,7 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float) -> None:
 async def main(seconds: float = 0) -> None:
     rest = KalshiREST()
     brti = BRTI()
+    brti.seed_v = await asyncio.to_thread(seed_vol_coinbase)
     feed = asyncio.create_task(run_brti(rest, brti))
     try:
         await status(rest, brti, seconds)
