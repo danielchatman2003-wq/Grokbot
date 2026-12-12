@@ -46,6 +46,7 @@ import os
 import websockets
 
 from kalshi_client import KalshiREST, WS_URL
+from paper_mm import PaperMM
 
 
 def iso_ts(s: str) -> float:
@@ -196,6 +197,8 @@ class MarketView:
         self.ticker = None
         self.book = None
         self.inv = None
+        self.paper = PaperMM(log=lambda m: print(m, flush=True))
+        self.fair = None                          # latest BRTI fair P(YES), set by status()
 
     async def run(self, rest: KalshiREST) -> None:
         n = 0
@@ -204,8 +207,14 @@ class MarketView:
             if t:
                 try:
                     self.book = await asyncio.to_thread(rest.top_of_book, t)
+                    tr = await asyncio.to_thread(rest._get, "/markets/trades",
+                                                 {"ticker": t, "limit": 200, "min_ts": int(time.time()) - 10})
+                    if t == self.ticker:
+                        self.paper.on_trades(tr.get("trades", []), self.fair)
                     if n % 5 == 0:
                         self.inv = await asyncio.to_thread(rest.position, t)
+                    if n % 10 == 0 and self.paper.pending:
+                        await asyncio.to_thread(self.paper.settle_pending, rest)
                 except Exception as e:
                     print(f"[kalshi] poll failed: {e!r}")
             n += 1
@@ -277,6 +286,8 @@ def detail(brti, view, K, close_ms, left, live, dist, V, src, sig, z, p, proj, l
                 ((1 - r) - b["no_bid"]) if b["no_bid"] is not None else None] if x is not None], default=None)
             out.append("edge after fees (maker fee 0): " + " | ".join(e)
                        + (" -> QUOTE" if best is not None and best > 0 else " -> no edge, don't quote"))
+    yb, ya = (b["yes_bid"], b["yes_ask"]) if b else (None, None)
+    out += view.paper.report((yb + ya) / 2 if yb is not None and ya is not None else None)
     return out
 
 
@@ -287,7 +298,8 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float, view: MarketView)
             market = await asyncio.to_thread(rest.current_btc15_market)
             if market and market["ticker"] != getattr(status, "last", None):
                 status.last = view.ticker = market["ticker"]
-                view.book = view.inv = None
+                view.book = view.inv = view.fair = None
+                view.paper.new_market(market["ticker"])
                 print(f"=== {market['ticker']} | price to beat {float(market['floor_strike']):,.2f} | closes {market['close_time']} ===")
         if market and brti.v1 is not None:
             K = float(market["floor_strike"])
@@ -312,6 +324,8 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float, view: MarketView)
                     z = dist / sig
                     p = NORM.cdf(z)
                     line += f" | z {z:+.2f} P(YES) {100*p:.1f}% P(NO) {100*(1-p):.1f}%"
+            view.fair = p
+            view.paper.requote(p, view.book, left)
             line += f" | {view.text()}"
             print(line, flush=True)
             if now.second % 10 == 0:
