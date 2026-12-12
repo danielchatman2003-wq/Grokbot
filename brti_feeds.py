@@ -22,7 +22,7 @@ Settlement (KXBTC15M): YES if the average of the 60 one-second BRTI prints befor
 least the price to beat (floor_strike), which is the same average taken before the open.
 
 Distance-to-volatility ratio (z), printed every second:
-  V      volatility in $/sqrt(second): stdev of the one-second BRTI changes over the last 5 minutes
+  V      volatility in $/sqrt(second): stdev of 15-second BRTI changes over the last 5 minutes / sqrt(15)
          (seeded at startup from the last 60 Coinbase 1-minute closes: stdev / sqrt(60))
   sigma  how far the settlement average can still move:
            more than 60 s left:  V * sqrt(T - 40)        (the final minute is averaged)
@@ -87,11 +87,14 @@ class Avg60:
         known = [v for t, v in self.prints.items() if start <= t < close_ms]
         return (sum(known) + (60 - len(known)) * live) / 60, len(known)
 
-    def vol(self, lookback_s: int = 300) -> tuple[float | None, int]:
-        """(stdev of one-second changes over the last lookback_s seconds, number of changes)"""
-        ts = sorted(self.prints)[-(lookback_s + 1):]
-        d = [self.prints[b] - self.prints[a] for a, b in zip(ts, ts[1:]) if b - a == 1000]
-        return (statistics.stdev(d), len(d)) if len(d) >= 30 else (None, len(d))
+    def vol(self, lookback_s: int = 300, step_s: int = 15) -> tuple[float | None, int]:
+        """V in $/sqrt(s) from the step_s-second BRTI changes over the last lookback_s seconds
+        (overlapping pairs): stdev / sqrt(step_s). One-second changes overstate V because BRTI
+        jitters and snaps back tick to tick; 15-second changes match the minute-level vol."""
+        now = max(self.prints) if self.prints else 0
+        d = [self.prints[t + step_s * 1000] - v for t, v in self.prints.items()
+             if t >= now - lookback_s * 1000 and t + step_s * 1000 in self.prints]
+        return (statistics.stdev(d) / math.sqrt(step_s), len(d)) if len(d) >= 60 else (None, len(d))
 
 
 def seed_vol_coinbase() -> float | None:
@@ -188,7 +191,7 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float) -> None:
                 line += (f" | SETTLE est {proj:,.2f} ({proj - K:+.2f} vs K) locked {locked}/60"
                          f" -> {'YES' if proj >= K else 'NO'}")
             v_brti, nv = brti.mine.vol()
-            V, src = (v_brti, "brti") if v_brti is not None and nv >= 120 else (brti.seed_v, "cb seed")
+            V, src = (v_brti, "brti") if v_brti is not None and nv >= 100 else (brti.seed_v, "cb seed")
             if V:
                 sig = remaining_sigma(V, left)
                 if sig > 1e-9:
