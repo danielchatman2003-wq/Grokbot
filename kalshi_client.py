@@ -57,6 +57,23 @@ class KalshiREST:
     def balance(self) -> str:
         return self._get("/portfolio/balance").get("balance_dollars")
 
+    def top_of_book(self, ticker: str) -> dict:
+        """Best YES/NO bids with sizes; asks follow from YES + NO = $1."""
+        ob = self._get(f"/markets/{ticker}/orderbook", {"depth": 10}).get("orderbook_fp", {})
+        def best(side):
+            lv = [(float(p), float(s)) for p, s in ob.get(f"{side}_dollars") or []]
+            return max(lv) if lv else (None, 0.0)
+        (yb, ys), (nb, ns) = best("yes"), best("no")
+        return {"yes_bid": yb, "yes_bid_size": ys, "no_bid": nb, "no_bid_size": ns,
+                "yes_ask": None if nb is None else 1 - nb, "no_ask": None if yb is None else 1 - yb}
+
+    def position(self, ticker: str) -> float:
+        """Contracts held in this market: positive = YES, negative = NO."""
+        for p in self._get("/portfolio/positions", {"ticker": ticker}).get("market_positions", []):
+            if p.get("ticker") == ticker:
+                return float(p.get("position_fp") or 0)
+        return 0.0
+
     def current_btc15_market(self) -> dict | None:
         """The open KXBTC15M market that closes soonest (ticker, floor_strike = price to beat, close_time...)."""
         data = self._get("/markets", {"series_ticker": "KXBTC15M", "status": "open", "limit": 20})

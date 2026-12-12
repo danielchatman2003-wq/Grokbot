@@ -27,6 +27,8 @@ Distance-to-volatility ratio (z), printed every second:
   sigma  how far the settlement average can still move:
            more than 60 s left:  V * sqrt(T - 40)        (the final minute is averaged)
            final minute (m s):   V * m^1.5 / (60*sqrt(3)) (part of the average is locked in)
+  book   Kalshi best YES bid/ask and NO bid/ask (polled every second)
+  inv    your contracts in this market (+ = YES, - = NO), polled every 5 seconds
   dist   live BRTI - K before the final minute; settlement estimate - K inside it
   z      dist / sigma;   P(YES) = normal CDF(z);   P(NO) = 1 - P(YES)
 
@@ -167,13 +169,45 @@ async def run_brti(rest: KalshiREST, brti: BRTI) -> None:
             await asyncio.sleep(1)
 
 
-async def status(rest: KalshiREST, brti: BRTI, seconds: float) -> None:
+class MarketView:
+    """Kalshi top of book and your inventory for the current market, polled in the background."""
+
+    def __init__(self):
+        self.ticker = None
+        self.book = None
+        self.inv = None
+
+    async def run(self, rest: KalshiREST) -> None:
+        n = 0
+        while True:
+            t = self.ticker
+            if t:
+                try:
+                    self.book = await asyncio.to_thread(rest.top_of_book, t)
+                    if n % 5 == 0:
+                        self.inv = await asyncio.to_thread(rest.position, t)
+                except Exception as e:
+                    print(f"[kalshi] poll failed: {e!r}")
+            n += 1
+            await asyncio.sleep(1)
+
+    def text(self) -> str:
+        b, f = self.book, (lambda x: "--" if x is None else f"{100*x:.1f}")
+        book = (f"YES {f(b['yes_bid'])}/{f(b['yes_ask'])}c NO {f(b['no_bid'])}/{f(b['no_ask'])}c"
+                if b else "book n/a")
+        inv = "n/a" if self.inv is None else ("flat" if self.inv == 0 else
+              f"{abs(self.inv):g} {'YES' if self.inv > 0 else 'NO'}")
+        return f"{book} | inv {inv}"
+
+
+async def status(rest: KalshiREST, brti: BRTI, seconds: float, view: MarketView) -> None:
     market, t_end = None, time.time() + seconds if seconds else float("inf")
     while time.time() < t_end:
         if market is None or time.time() >= iso_ts(market["close_time"]):
             market = await asyncio.to_thread(rest.current_btc15_market)
             if market and market["ticker"] != getattr(status, "last", None):
-                status.last = market["ticker"]
+                status.last = view.ticker = market["ticker"]
+                view.book = view.inv = None
                 print(f"=== {market['ticker']} | price to beat {float(market['floor_strike']):,.2f} | closes {market['close_time']} ===")
         if market and brti.v1 is not None:
             K = float(market["floor_strike"])
@@ -198,6 +232,7 @@ async def status(rest: KalshiREST, brti: BRTI, seconds: float) -> None:
                     z = dist / sig
                     p = 0.5 * (1 + math.erf(z / math.sqrt(2)))
                     line += f" | V {V:.2f} ({src}) sigma ${sig:,.2f} dist/vol z {z:+.2f} P(YES) {100*p:.1f}% P(NO) {100*(1-p):.1f}%"
+            line += f" | {view.text()}"
             if brti.checks:
                 line += f" | check vs Kalshi: {brti.checks} full windows, max diff ${brti.max_diff:.4f}"
             print(line, flush=True)
@@ -208,11 +243,13 @@ async def main(seconds: float = 0) -> None:
     rest = KalshiREST()
     brti = BRTI()
     brti.seed_v = await asyncio.to_thread(seed_vol_coinbase)
+    view = MarketView()
     feed = asyncio.create_task(run_brti(rest, brti))
+    poll = asyncio.create_task(view.run(rest))
     try:
-        await status(rest, brti, seconds)
+        await status(rest, brti, seconds, view)
     finally:
-        feed.cancel()
+        feed.cancel(); poll.cancel()
 
 
 if __name__ == "__main__":
