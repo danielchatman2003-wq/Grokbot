@@ -12,6 +12,8 @@ Two paper accounts run side by side, because we cannot see our place in the queu
   'touch'   fills when a trade prints AT our price or better (front of queue: optimistic)
   'through' fills only when a trade prints THROUGH our price (back of queue: what live trading matched)
 Maker fee is 0 (your account). Settlement pays $1 per winning contract.
+Position is one net number, as on Kalshi: buying NO while holding YES closes YES. Each fill is at most
+1 contract and never more than the trade's own size.
 """
 import time
 from collections import deque
@@ -24,41 +26,45 @@ STOP_S = 30
 
 
 class PaperAccount:
+    """One net position, like Kalshi: + = YES contracts held, - = NO contracts held.
+    Buying NO while holding YES closes YES (and vice versa); a closed YES+NO pair is worth $1,
+    so its profit (1 - YES price - NO price) is realized at once."""
+
     def __init__(self, mode: str):
         self.mode = mode
-        self.yes = self.no = 0.0
-        self.cash = 0.0
+        self.pos = 0.0                           # net contracts: + YES / - NO
+        self.cash = 0.0                          # in YES terms: buy YES at p -> -p; buy NO at q -> +(1-q) and pos -1
         self.fills = []                          # (t, side, price, mid_at_fill)
         self.settled_pnl = 0.0
         self.markets = 0
 
     @property
     def net(self) -> float:
-        return self.yes - self.no
+        return self.pos
 
-    def fill(self, side: str, price: float, mid: float | None, log) -> None:
+    def holds(self) -> str:
+        return "flat" if abs(self.pos) < 1e-9 else f"{abs(self.pos):g} {'YES' if self.pos > 0 else 'NO'}"
+
+    def fill(self, side: str, price: float, size: float, mid: float | None, log) -> None:
         if side == "YES":
-            self.yes += 1
+            self.pos += size; self.cash -= size * price
         else:
-            self.no += 1
-        self.cash -= price
+            self.pos -= size; self.cash += size * (1 - price)
+        self.pos = round(self.pos, 6)
         self.fills.append((time.time(), side, price, mid))
-        log(f"PAPER FILL [{self.mode}] BUY 1 {side} @ {100*price:.1f}c | holds {self.yes:g} YES / {self.no:g} NO")
+        log(f"PAPER FILL [{self.mode}] BUY {size:g} {side} @ {100*price:.1f}c | now holds {self.holds()}")
 
     def mark(self, yes_mid: float | None) -> float | None:
-        """Mark-to-market P&L of this market's position at Kalshi's mid."""
-        if yes_mid is None:
-            return None
-        return self.cash + self.yes * yes_mid + self.no * (1 - yes_mid)
+        """P&L of this market so far, open position marked at Kalshi's mid."""
+        return None if yes_mid is None else self.cash + self.pos * yes_mid
 
     def settle(self, result: str, log) -> None:
-        payout = self.yes * (result == "yes") + self.no * (result == "no")
-        pnl = self.cash + payout
+        pnl = self.cash + self.pos * (result == "yes")
         self.settled_pnl += pnl
         self.markets += 1
-        log(f"PAPER SETTLE [{self.mode}] result {result.upper()} | held {self.yes:g} YES / {self.no:g} NO | "
+        log(f"PAPER SETTLE [{self.mode}] result {result.upper()} | held {self.holds()} | "
             f"{len(self.fills)} fills | market P&L {100*pnl:+.1f}c | total {100*self.settled_pnl:+.1f}c over {self.markets} markets")
-        self.yes = self.no = self.cash = 0.0
+        self.pos = self.cash = 0.0
         self.fills = []
 
 
@@ -125,13 +131,16 @@ class PaperMM:
                 if not room or val - q < MIN_EDGE:
                     continue
                 if (a.mode == "touch" and px <= q + 1e-9) or (a.mode == "through" and px < q - 1e-9):
-                    a.fill(side, q, mid, self.log)
+                    room_left = MAX_INV - a.net if side == "YES" else MAX_INV + a.net
+                    size = min(1.0, float(t["count_fp"]), room_left)
+                    if size > 1e-6:
+                        a.fill(side, q, size, mid, self.log)
         if len(self.seen) > 20000:
             self.seen = set(list(self.seen)[-5000:])
 
     # ---------- rollover / settlement ----------
     def new_market(self, ticker: str) -> None:
-        if self.ticker and any(a.yes or a.no or a.fills for a in self.accts.values()):
+        if self.ticker and any(a.pos or a.fills for a in self.accts.values()):
             snap = {m: a for m, a in self.accts.items()}
             self.pending.append((self.ticker, snap))
             self.accts = {m: PaperAccount(m) for m in ("touch", "through")}
@@ -174,7 +183,7 @@ class PaperMM:
         out = [f"paper quotes: {q}"]
         for a in self.accts.values():
             mk = a.mark(yes_mid)
-            out.append(f"paper [{a.mode:7s}] holds {a.yes:g} YES / {a.no:g} NO | {len(a.fills)} fills | "
+            out.append(f"paper [{a.mode:7s}] holds {a.holds()} | {len(a.fills)} fills | "
                        f"mark {('n/a' if mk is None else f'{100*mk:+.1f}c')} | 30s markout {self.markout(a)} | "
                        f"settled total {100*a.settled_pnl:+.1f}c over {a.markets} mkts")
         return out
