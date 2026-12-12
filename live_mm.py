@@ -168,6 +168,16 @@ async def main(ticker: str) -> None:
                         print(f"[live] {now_s()} POST {s} bid @ {100*want[s]:.1f}c (fair YES {100*fair:.1f}c, pos {pos:+g}, {left:.0f}s left)", flush=True)
                     else:
                         print(f"[live] {now_s()} post {s} failed http {st}: {json.dumps(o)[:200]}", flush=True)
+            mnow = int(time.time() // 60)
+            if mnow != getattr(main, "last_min", None):
+                main.last_min = mnow
+                f = lambda x: "--" if x is None else f"{100*x:.1f}c"
+                rs = " ".join(f"{s} bid {f(resting[s][1])}" if resting[s] else f"{s} --" for s in resting)
+                why = ("spread is one tick: no way to the front" if book and book["yes_bid"] is not None
+                       and book["yes_ask"] is not None and book["yes_ask"] - book["yes_bid"] <= tick(book["yes_bid"]) + 1e-9 else "")
+                print(f"[live] {now_s()} STATUS {left:.0f}s left | fair YES {f(fair)} | book YES {f(book and book['yes_bid'])}/"
+                      f"{f(book and book['yes_ask'])} | our orders: {rs} | position {pos:+g} | "
+                      f"balance ${float(rest.balance()):.2f}" + (f" | {why}" if why and not any(resting.values()) else ""), flush=True)
             await asyncio.sleep(1)
     finally:
         r1 = await od.cancel_all()
