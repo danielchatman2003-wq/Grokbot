@@ -4,10 +4,11 @@ Every second:
   fair P(YES) from CF Benchmarks BRTI (distance to K / vol scaled to time left, as brti_feeds.py)
   reservation r = fair - INV_SKEW * position (position read from Kalshi: + YES / - NO)
   DIRECTION FIRST (z = distance to K / vol scaled to time left):
-    |z| >= Z_PULL, or Kalshi's mid moving 3c+ toward 0/1 in 5 s: pull entries (exits stay).
-    Holding inventory: always quote the side that reduces it, at the best bid, until the close.
-    Flat and calm: join the best bid on both sides to collect the 1c spread.
-    After a fill, no quote on the opposite side for COOLDOWN_S (no churning).
+    EXIT (holding inventory): always quote the side that reduces it, at the best bid, until the close.
+    NEW ENTRY (flat only): only when |z| >= ENTRY_Z, only on the side z points to (z>0 YES, z<0 NO),
+    at least COOLDOWN_S after the last fill. Opening the side opposite the last entry also needs
+    FLIP_S seconds AND z to have crossed zero. No entries with |z| >= Z_PULL or when Kalshi's mid
+    moves 3c+ toward 0/1 in 5 s.
     Every fill is logged with z, seconds left and fair value.
   Collect the 1c spread: rest a YES bid and a NO bid (= YES ask) at the best prices, on every side
   where our value >= our price (both sides whenever fair is inside the spread). If the spread is
@@ -40,7 +41,9 @@ Z_PULL = float(sys.argv[sys.argv.index("--z-pull") + 1]) if "--z-pull" in sys.ar
 FAST_MOVE = 0.03 # Kalshi YES mid moving this far toward 0 or 1 ...
 FAST_WINDOW = 5  # ... within this many seconds also pulls entries
 DRY = "--dry" in sys.argv   # --dry: run everything but never send an order
-COOLDOWN_S = 10  # after a fill, no quote on the opposite side for this long (no churning both sides)
+COOLDOWN_S = 10  # after any fill, no NEW entry on either side for this long (fresh z check first)
+FLIP_S = 30      # a new entry on the side OPPOSITE the last entry needs 30 s AND z to have crossed zero
+ENTRY_Z = 1.0    # open a new position only when |z| >= this, and only on the side z points to
 
 
 def tick(p: float) -> float:
@@ -114,6 +117,8 @@ async def main(ticker: str) -> None:
     print(f"[live] balance ${start_bal:.2f}", flush=True)
     last_pos = None
     last_fill = None                # (side, time) of the most recent fill
+    last_entry = None               # (side, time) of the most recent opening fill
+    z_crossed = False
     last_reason = None
     lz = lfair = None
     mids = deque()
@@ -147,6 +152,9 @@ async def main(ticker: str) -> None:
                 print(f"[live] {now_s()} POSITION {pos:+g} (+YES/-NO)", flush=True)
                 if last_pos is not None:
                     last_fill = ("YES" if pos > last_pos else "NO", time.time())
+                    if abs(pos) > abs(last_pos) + 1e-9:            # moved away from flat = a new entry
+                        last_entry = ("YES" if pos > 0 else "NO", time.time())
+                        z_crossed = False
                     try:
                         ff = await asyncio.to_thread(rest._get, "/portfolio/fills", {"ticker": ticker, "limit": 20})
                     except Exception:
@@ -197,22 +205,27 @@ async def main(ticker: str) -> None:
                       f"(z {'--' if z is None else f'{z:+.2f}'}, {left:.0f}s left)", flush=True)
                 last_reason = key
 
-            def cooled(side):                       # no quote on the side opposite the last fill for COOLDOWN_S
-                return not (last_fill and last_fill[0] != side and time.time() - last_fill[1] < COOLDOWN_S)
+            # z crossed zero since the last entry? (needed before opening the other side)
+            if z is not None and last_entry and ((last_entry[0] == "YES" and z < 0) or (last_entry[0] == "NO" and z > 0)):
+                z_crossed = True
 
             if book and pos != 0 and left > 1:
-                # holding inventory: ALWAYS work an exit (market makers flatten, they don't hold to
-                # settlement). Only the side that reduces it, passively at the best bid, never crossing.
-                # The opposite-fill cooldown applies, except in the final minute.
+                # EXIT (separate from entries): holding inventory, always quote the side that reduces it,
+                # passively at the best bid, until the close. No cooldown on exits.
                 s_ = "NO" if pos > 0 else "YES"
                 bid = book["no_bid"] if s_ == "NO" else book["yes_bid"]
-                if bid is not None and (cooled(s_) or left <= 60):
+                if bid is not None:
                     want[s_] = bid
-            if book and pos == 0 and left >= STOP_S and not elevated:
-                # flat and calm: join the best bid on both sides to collect the spread
-                for s, val, bid in (("YES", fair, book["yes_bid"]), ("NO", 1 - fair, book["no_bid"])):
-                    if bid is not None and cooled(s) and val - bid >= MIN_EDGE:
-                        want[s] = bid
+            elif book and pos == 0 and left >= STOP_S and not elevated and z is not None and abs(z) >= ENTRY_Z:
+                # NEW ENTRY: only on the side z points to, only with |z| >= ENTRY_Z
+                side = "YES" if z > 0 else "NO"
+                since_fill = time.time() - last_fill[1] if last_fill else 1e9
+                ok = since_fill >= COOLDOWN_S
+                if ok and last_entry and side != last_entry[0]:
+                    ok = time.time() - last_entry[1] >= FLIP_S and z_crossed     # flipping needs both
+                bid = book["yes_bid"] if side == "YES" else book["no_bid"]
+                if ok and bid is not None:
+                    want[side] = bid
 
             lz, lfair = z, fair
             for s in ("YES", "NO"):
