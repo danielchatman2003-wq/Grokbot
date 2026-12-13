@@ -155,7 +155,7 @@ async def main(ticker: str) -> None:
                                          ("NO", 1 - r, book["no_bid"], book["no_ask"])):
                     if bid is None or ask is None:
                         continue
-                    room = pos < MAX_INV if s == "YES" else pos > -MAX_INV
+                    room = pos + SIZE <= MAX_INV + 1e-9 if s == "YES" else pos - SIZE >= -MAX_INV - 1e-9
                     mine = resting[s][1] if resting[s] else None
                     if mine is not None and abs(mine - bid) < 1e-9:
                         px = bid                     # we are at the best bid: keep our place in line
