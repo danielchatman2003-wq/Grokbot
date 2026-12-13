@@ -118,9 +118,17 @@ async def main(ticker: str) -> None:
                 await asyncio.sleep(1); continue
             live_ids = {o.get("order_id") for o in rr.get("orders", [])}
             for s in resting:                       # a filled/cancelled order is gone from the resting list
-                if resting[s] and resting[s][0] not in live_ids:
+                # A just-posted order can take a moment to show up in the resting list, so only
+                # forget it once it has been missing for 3 s; otherwise we post a duplicate.
+                if resting[s] and resting[s][0] not in live_ids and time.time() - resting[s][2] > 3:
                     print(f"[live] {now_s()} {s} order @ {100*resting[s][1]:.1f}c no longer resting (filled or cancelled)", flush=True)
                     resting[s] = None
+            tracked = {v[0] for v in resting.values() if v}
+            for o in rr.get("orders", []):          # any order we are not tracking is an orphan: cancel it
+                if o.get("order_id") not in tracked and o.get("created_time") and \
+                        time.time() - iso_ts(o["created_time"]) > 3:
+                    c = await od.cancel(o["order_id"], ticker, xi)
+                    print(f"[live] {now_s()} CANCEL orphan order {o['order_id'][:8]} http {c.get('_http_status')}", flush=True)
             if pos != last_pos:
                 print(f"[live] {now_s()} POSITION {pos:+g} (+YES/-NO)", flush=True)
                 last_pos = pos
@@ -185,7 +193,7 @@ async def main(ticker: str) -> None:
                     oid = o.get("order_id") or (o.get("order") or {}).get("order_id")
                     st = o.get("_http_status")
                     if oid and st in (200, 201):
-                        resting[s] = (oid, want[s])
+                        resting[s] = (oid, want[s], time.time())
                         print(f"[live] {now_s()} POST {s} bid @ {100*want[s]:.1f}c (fair YES {("--" if fair is None else f"{100*fair:.1f}c")}, pos {pos:+g}, {left:.0f}s left)", flush=True)
                     else:
                         print(f"[live] {now_s()} post {s} failed http {st}: {json.dumps(o)[:200]}", flush=True)
