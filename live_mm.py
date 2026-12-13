@@ -3,6 +3,10 @@
 Every second:
   fair P(YES) from CF Benchmarks BRTI (distance to K / vol scaled to time left, as brti_feeds.py)
   reservation r = fair - INV_SKEW * position (position read from Kalshi: + YES / - NO)
+  DIRECTION FIRST (z = distance to K / vol scaled to time left):
+    z >= +Z_DIR: only bid YES (buy with the direction, hold it); never sell YES / buy NO.
+    z <= -Z_DIR: only bid NO; never buy YES.
+    |z| < Z_DIR: collect the 1c spread as below.
   Collect the 1c spread: rest a YES bid and a NO bid (= YES ask) at the best prices, on every side
   where our value >= our price (both sides whenever fair is inside the spread). If the spread is
   wider than one tick we step one tick in front; if our order is already the best bid we keep it.
@@ -29,6 +33,7 @@ INV_SKEW = 0.02
 MAX_INV = 2                     # keep inventory small
 STOP_S = 30
 SIZE = 1
+Z_DIR = 0.5      # |distance / remaining vol| above this = the market has a direction: trade only with it
 
 
 def tick(p: float) -> float:
@@ -135,10 +140,15 @@ async def main(ticker: str) -> None:
                         fair = NORM.cdf(dist / sig)
 
             want = {"YES": None, "NO": None}
-            if book and left >= STOP_S and (fair is None or not (0.03 <= fair <= 0.97)) and pos != 0:
-                s, bid = ("NO", book["no_bid"]) if pos > 0 else ("YES", book["yes_bid"])
-                if bid is not None:
-                    want[s] = bid                    # no fair value yet / extreme: still offer to sell inventory
+            z = dist / sig if fair is not None else None
+            # direction from distance-to-vol: z >= Z_DIR -> YES is winning, z <= -Z_DIR -> NO is winning
+            trend = None if z is None else ("YES" if z >= Z_DIR else "NO" if z <= -Z_DIR else None)
+            if book and left >= STOP_S and pos != 0 and (fair is None or not (0.03 <= fair <= 0.97)):
+                # no fair value yet, or market nearly decided: only get out of a position AGAINST the direction
+                against = fair is None or (pos > 0 and fair < 0.5) or (pos < 0 and fair > 0.5)
+                s_, bid = ("NO", book["no_bid"]) if pos > 0 else ("YES", book["yes_bid"])
+                if against and bid is not None:
+                    want[s_] = bid
             elif fair is not None and left >= STOP_S and 0.03 <= fair <= 0.97 and book:
                 r = fair - INV_SKEW * pos
                 for s, val, bid, ask in (("YES", r, book["yes_bid"], book["yes_ask"]),
@@ -152,10 +162,16 @@ async def main(ticker: str) -> None:
                     elif round(bid + tick(bid), 4) < ask - 1e-9:
                         px = round(bid + tick(bid), 4)   # spread wider than a tick: step to the front
                     else:
-                        px = bid                     # one-tick spread: join the best bid on both sides to earn it
-                    exiting = (s == "NO" and pos > 0) or (s == "YES" and pos < 0)
-                    if exiting or (room and val - px >= MIN_EDGE):
-                        want[s] = px                 # always offer to sell down any inventory we hold
+                        px = bid                     # one-tick spread: join the best bid
+                    if trend is not None:
+                        # directional: only ever buy the side that is winning; never fade it
+                        if s == trend and room:
+                            want[s] = px
+                    else:
+                        # near the strike (|z| < Z_DIR): collect the spread on both sides, sell down inventory
+                        exiting = (s == "NO" and pos > 0) or (s == "YES" and pos < 0)
+                        if exiting or (room and val - px >= MIN_EDGE):
+                            want[s] = px
 
             for s in ("YES", "NO"):
                 cur = resting[s]
@@ -180,7 +196,8 @@ async def main(ticker: str) -> None:
                 rs = " ".join(f"{s} bid {f(resting[s][1])}" if resting[s] else f"{s} --" for s in resting)
                 why = ("spread is one tick: no way to the front" if book and book["yes_bid"] is not None
                        and book["yes_ask"] is not None and book["yes_ask"] - book["yes_bid"] <= tick(book["yes_bid"]) + 1e-9 else "")
-                print(f"[live] {now_s()} STATUS {left:.0f}s left | fair YES {f(fair)} | book YES {f(book and book['yes_bid'])}/"
+                zs = "--" if fair is None else f"{dist / sig:+.2f}"
+                print(f"[live] {now_s()} STATUS {left:.0f}s left | z {zs} | fair YES {f(fair)} | book YES {f(book and book['yes_bid'])}/"
                       f"{f(book and book['yes_ask'])} | our orders: {rs} | position {pos:+g} | "
                       f"start balance ${start_bal:.2f}" + (f" | {why}" if why and not any(resting.values()) else ""), flush=True)
             await asyncio.sleep(1)
