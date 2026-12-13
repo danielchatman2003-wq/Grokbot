@@ -244,6 +244,8 @@ async def main(ticker: str) -> None:
                         print(f"[live] {now_s()} POST {s} bid @ {100*want[s]:.1f}c (fair YES {("--" if fair is None else f"{100*fair:.1f}c")}, pos {pos:+g}, {left:.0f}s left)", flush=True)
                     else:
                         print(f"[live] {now_s()} post {s} failed http {st}: {json.dumps(o)[:200]}", flush=True)
+            if int(time.time()) % 10 == 0:
+                brti.mine.save()                    # so the next market starts with warm BRTI history
             mnow = int(time.time() // 60)
             if mnow != getattr(main, "last_min", None):
                 main.last_min = mnow
@@ -257,6 +259,10 @@ async def main(ticker: str) -> None:
                       f"start balance ${start_bal:.2f}" + (f" | {why}" if why and not any(resting.values()) else ""), flush=True)
             await asyncio.sleep(1)
     finally:
+        try:
+            brti.mine.save()
+        except Exception:
+            pass
         r1 = await od.cancel_all()
         print(f"[live] {now_s()} final cancel-all http {r1.get('_http_status')}", flush=True)
         await od.session.close()
