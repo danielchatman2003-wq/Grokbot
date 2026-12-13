@@ -4,9 +4,12 @@ Every second:
   fair P(YES) from CF Benchmarks BRTI (distance to K / vol scaled to time left, as brti_feeds.py)
   reservation r = fair - INV_SKEW * position (position read from Kalshi: + YES / - NO)
   DIRECTION FIRST (z = distance to K / vol scaled to time left):
-    z >= +Z_DIR: only bid YES (buy with the direction, hold it); never sell YES / buy NO.
-    z <= -Z_DIR: only bid NO; never buy YES.
-    |z| < Z_DIR: collect the 1c spread as below.
+    |z| >= Z_PULL, or Kalshi's mid moving 3c+ toward 0/1 in 5 s: pull entries. Keep only an exit
+    for a position on the losing side of z (passive, never crossing).
+    Holding inventory: quote only the side that reduces it, at the best bid.
+    Flat and calm: join the best bid on both sides to collect the 1c spread.
+    After a fill, no quote on the opposite side for COOLDOWN_S (no churning).
+    Every fill is logged with z, seconds left and fair value.
   Collect the 1c spread: rest a YES bid and a NO bid (= YES ask) at the best prices, on every side
   where our value >= our price (both sides whenever fair is inside the spread). If the spread is
   wider than one tick we step one tick in front; if our order is already the best bid we keep it.
@@ -21,6 +24,7 @@ import json
 import sys
 import time
 import uuid
+from collections import deque
 from datetime import datetime
 
 import aiohttp
@@ -33,7 +37,11 @@ INV_SKEW = 0.02
 MAX_INV = 2                     # keep inventory small
 STOP_S = 30
 SIZE = 1
-Z_DIR = 0.5      # |distance / remaining vol| above this = the market has a direction: trade only with it
+Z_PULL = 0.5     # |distance / remaining vol| at or above this: pull entries (the market has a direction)
+FAST_MOVE = 0.03 # Kalshi YES mid moving this far toward 0 or 1 ...
+FAST_WINDOW = 5  # ... within this many seconds also pulls entries
+DRY = "--dry" in sys.argv   # --dry: run everything but never send an order
+COOLDOWN_S = 10  # after a fill, no quote on the opposite side for this long (no churning both sides)
 
 
 def tick(p: float) -> float:
@@ -67,6 +75,8 @@ class Orders:
             return d
 
     async def post(self, ticker, yes_side, yes_price, xi) -> dict:
+        if DRY:
+            return {"order_id": "dry-" + str(uuid.uuid4()), "_http_status": 201}
         body = {"ticker": ticker, "client_order_id": str(uuid.uuid4()), "side": yes_side,
                 "count": f"{SIZE:.2f}", "price": f"{yes_price:.4f}", "time_in_force": "good_till_canceled",
                 "post_only": True, "self_trade_prevention_type": "taker_at_cross",
@@ -104,6 +114,11 @@ async def main(ticker: str) -> None:
     start_bal = float(rest.balance())
     print(f"[live] balance ${start_bal:.2f}", flush=True)
     last_pos = None
+    last_fill = None                # (side, time) of the most recent fill
+    last_reason = None
+    lz = lfair = None
+    mids = deque()
+    seen_fills = {x.get("trade_id") for x in rest._get("/portfolio/fills", {"ticker": ticker, "limit": 200}).get("fills", [])}
     try:
         while time.time() < close + 2:
             if time.time() < iso_ts(m["open_time"]):
@@ -131,6 +146,22 @@ async def main(ticker: str) -> None:
                     print(f"[live] {now_s()} CANCEL orphan order {o['order_id'][:8]} http {c.get('_http_status')}", flush=True)
             if pos != last_pos:
                 print(f"[live] {now_s()} POSITION {pos:+g} (+YES/-NO)", flush=True)
+                if last_pos is not None:
+                    last_fill = ("YES" if pos > last_pos else "NO", time.time())
+                    try:
+                        ff = await asyncio.to_thread(rest._get, "/portfolio/fills", {"ticker": ticker, "limit": 20})
+                    except Exception:
+                        ff = {}
+                    for x in reversed(ff.get("fills", [])):
+                        if x.get("trade_id") in seen_fills:
+                            continue
+                        seen_fills.add(x.get("trade_id"))
+                        yp = float(x["yes_price_dollars"]); n = float(x["count_fp"])
+                        what = f"BUY YES @ {100*yp:.0f}c" if x["side"] == "yes" and x["action"] == "buy" \
+                            else f"BUY NO @ {100*(1-yp):.0f}c"
+                        print(f"[live] {now_s()} FILL {what} x{n:g} | z {'--' if lz is None else f'{lz:+.2f}'} | "
+                              f"{left:.0f}s left | fair YES {'--' if lfair is None else f'{100*lfair:.1f}c'} | "
+                              f"pos {pos:+g}", flush=True)
                 last_pos = pos
 
             # fair value from BRTI
@@ -149,38 +180,44 @@ async def main(ticker: str) -> None:
 
             want = {"YES": None, "NO": None}
             z = dist / sig if fair is not None else None
-            # direction from distance-to-vol: z >= Z_DIR -> YES is winning, z <= -Z_DIR -> NO is winning
-            trend = None if z is None else ("YES" if z >= Z_DIR else "NO" if z <= -Z_DIR else None)
-            if book and left >= STOP_S and pos != 0 and (fair is None or not (0.03 <= fair <= 0.97)):
-                # no fair value yet, or market nearly decided: only get out of a position AGAINST the direction
-                against = fair is None or (pos > 0 and fair < 0.5) or (pos < 0 and fair > 0.5)
-                s_, bid = ("NO", book["no_bid"]) if pos > 0 else ("YES", book["yes_bid"])
-                if against and bid is not None:
-                    want[s_] = bid
-            elif fair is not None and left >= STOP_S and 0.03 <= fair <= 0.97 and book:
-                r = fair - INV_SKEW * pos
-                for s, val, bid, ask in (("YES", r, book["yes_bid"], book["yes_ask"]),
-                                         ("NO", 1 - r, book["no_bid"], book["no_ask"])):
-                    if bid is None or ask is None:
-                        continue
-                    room = pos + SIZE <= MAX_INV + 1e-9 if s == "YES" else pos - SIZE >= -MAX_INV - 1e-9
-                    mine = resting[s][1] if resting[s] else None
-                    if mine is not None and abs(mine - bid) < 1e-9:
-                        px = bid                     # we are at the best bid: keep our place in line
-                    elif round(bid + tick(bid), 4) < ask - 1e-9:
-                        px = round(bid + tick(bid), 4)   # spread wider than a tick: step to the front
-                    else:
-                        px = bid                     # one-tick spread: join the best bid
-                    if trend is not None:
-                        # directional: only ever buy the side that is winning; never fade it
-                        if s == trend and room:
-                            want[s] = px
-                    else:
-                        # near the strike (|z| < Z_DIR): collect the spread on both sides, sell down inventory
-                        exiting = (s == "NO" and pos > 0) or (s == "YES" and pos < 0)
-                        if exiting or (room and val - px >= MIN_EDGE):
-                            want[s] = px
+            mid = (book["yes_bid"] + book["yes_ask"]) / 2 if book and book["yes_bid"] is not None \
+                and book["yes_ask"] is not None else None
+            if mid is not None:
+                mids.append((time.time(), mid))
+            while mids and time.time() - mids[0][0] > FAST_WINDOW:
+                mids.popleft()
+            # fast move toward an extreme: the mid moved FAST_MOVE+ in the last few seconds, away from 50c
+            move = mids[-1][1] - mids[0][1] if len(mids) > 1 else 0.0
+            fast = abs(move) >= FAST_MOVE and (move > 0) == (mids[-1][1] > 0.5)
+            elevated = z is None or abs(z) >= Z_PULL or fast
+            reason = ("no fair value yet" if z is None else f"|z| {abs(z):.2f} >= {Z_PULL}" if abs(z) >= Z_PULL
+                      else f"Kalshi mid moved {100*move:+.1f}c in {FAST_WINDOW}s" if fast else "")
+            key = reason.split(" ")[0] if reason else ""    # log only when the kind of reason changes
+            if key != last_reason:
+                print(f"[live] {now_s()} {'PULL entries: ' + reason if elevated else 'calm: quoting'} "
+                      f"(z {'--' if z is None else f'{z:+.2f}'}, {left:.0f}s left)", flush=True)
+                last_reason = key
 
+            def cooled(side):                       # no quote on the side opposite the last fill for COOLDOWN_S
+                return not (last_fill and last_fill[0] != side and time.time() - last_fill[1] < COOLDOWN_S)
+
+            if book and left >= STOP_S:
+                if pos != 0:
+                    # holding inventory: only quote the side that reduces it, passively at the best bid
+                    s_ = "NO" if pos > 0 else "YES"
+                    bid = book["no_bid"] if s_ == "NO" else book["yes_bid"]
+                    # when elevated, keep the exit only if our position is on the losing side of z
+                    against = z is None or (pos > 0 and z < 0) or (pos < 0 and z > 0)
+                    if bid is not None and cooled(s_) and (not elevated or against):
+                        want[s_] = bid
+                elif not elevated:
+                    # flat and calm: join the best bid on both sides to collect the spread
+                    r = fair
+                    for s, val, bid in (("YES", r, book["yes_bid"]), ("NO", 1 - r, book["no_bid"])):
+                        if bid is not None and cooled(s) and val - bid >= MIN_EDGE:
+                            want[s] = bid
+
+            lz, lfair = z, fair
             for s in ("YES", "NO"):
                 cur = resting[s]
                 if cur and (want[s] is None or abs(cur[1] - want[s]) > 1e-9):
