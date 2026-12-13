@@ -4,9 +4,8 @@ Every second:
   fair P(YES) from CF Benchmarks BRTI (distance to K / vol scaled to time left, as brti_feeds.py)
   reservation r = fair - INV_SKEW * position (position read from Kalshi: + YES / - NO)
   DIRECTION FIRST (z = distance to K / vol scaled to time left):
-    |z| >= Z_PULL, or Kalshi's mid moving 3c+ toward 0/1 in 5 s: pull entries. Keep only an exit
-    for a position on the losing side of z (passive, never crossing).
-    Holding inventory: quote only the side that reduces it, at the best bid.
+    |z| >= Z_PULL, or Kalshi's mid moving 3c+ toward 0/1 in 5 s: pull entries (exits stay).
+    Holding inventory: always quote the side that reduces it, at the best bid, until the close.
     Flat and calm: join the best bid on both sides to collect the 1c spread.
     After a fill, no quote on the opposite side for COOLDOWN_S (no churning).
     Every fill is logged with z, seconds left and fair value.
@@ -14,8 +13,8 @@ Every second:
   where our value >= our price (both sides whenever fair is inside the spread). If the spread is
   wider than one tick we step one tick in front; if our order is already the best bid we keep it.
   post-only, 1 contract each; an order is cancelled and re-posted whenever its target changes.
-No quoting with fair outside 3-97c, with no vol yet, or in the last STOP_S seconds. Positions are
-held to settlement. On exit (market close or Ctrl-C) every resting order is cancelled.
+No new entries with no vol yet or in the last STOP_S seconds. Inventory is never held to
+settlement on purpose: an exit quote at the best bid is worked until the close. On exit (market close or Ctrl-C) every resting order is cancelled.
 
 Run:  python3 live_mm.py KXBTC15M-26DEC121900-00
 """
@@ -201,21 +200,19 @@ async def main(ticker: str) -> None:
             def cooled(side):                       # no quote on the side opposite the last fill for COOLDOWN_S
                 return not (last_fill and last_fill[0] != side and time.time() - last_fill[1] < COOLDOWN_S)
 
-            if book and left >= STOP_S:
-                if pos != 0:
-                    # holding inventory: only quote the side that reduces it, passively at the best bid
-                    s_ = "NO" if pos > 0 else "YES"
-                    bid = book["no_bid"] if s_ == "NO" else book["yes_bid"]
-                    # when elevated, keep the exit only if our position is on the losing side of z
-                    against = z is None or (pos > 0 and z < 0) or (pos < 0 and z > 0)
-                    if bid is not None and cooled(s_) and (not elevated or against):
-                        want[s_] = bid
-                elif not elevated:
-                    # flat and calm: join the best bid on both sides to collect the spread
-                    r = fair
-                    for s, val, bid in (("YES", r, book["yes_bid"]), ("NO", 1 - r, book["no_bid"])):
-                        if bid is not None and cooled(s) and val - bid >= MIN_EDGE:
-                            want[s] = bid
+            if book and pos != 0 and left > 1:
+                # holding inventory: ALWAYS work an exit (market makers flatten, they don't hold to
+                # settlement). Only the side that reduces it, passively at the best bid, never crossing.
+                # The opposite-fill cooldown applies, except in the final minute.
+                s_ = "NO" if pos > 0 else "YES"
+                bid = book["no_bid"] if s_ == "NO" else book["yes_bid"]
+                if bid is not None and (cooled(s_) or left <= 60):
+                    want[s_] = bid
+            if book and pos == 0 and left >= STOP_S and not elevated:
+                # flat and calm: join the best bid on both sides to collect the spread
+                for s, val, bid in (("YES", fair, book["yes_bid"]), ("NO", 1 - fair, book["no_bid"])):
+                    if bid is not None and cooled(s) and val - bid >= MIN_EDGE:
+                        want[s] = bid
 
             lz, lfair = z, fair
             for s in ("YES", "NO"):
