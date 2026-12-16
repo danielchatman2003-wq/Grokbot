@@ -1,19 +1,20 @@
-"""Kalshi KXBTC15M SELECTIVE VALUE bot - LIVE, 1 contract. CF Benchmarks BRTI (via Kalshi) only.
+"""Kalshi KXBTC15M SELECTIVE VALUE bot - LIVE, up to 10 contracts. CF Benchmarks BRTI (via Kalshi) only.
 
 Fair value (every second):
   1. distance  = BRTI - strike (floor_strike)
   2. drift     = BRTI - 60 s average, capped at +-sigma, half weight
-  3. denom     = sigma * sqrt((seconds_left - 40) / 20)
+  3. denom     = sigma * sqrt((seconds_left - 40) / 60)   (sigma is $/minute, so time is in minutes)
                  sigma = BTC per-minute volatility from BRTI: max(last 10 min, last 60 min)
   4. z         = (BRTI + drift_adj - strike) / denom ;  model fair = Phi(z) * 100c
   5. fair      = 0.7 * model fair + 0.3 * market mid
 
 Rules (one window at a time):
-  - At most ONE entry per window, 1 contract, never both sides, no re-entry after an exit.
+  - At most ONE entry per window, up to 10 contracts (fewer if the balance can't cover 10), never both sides, no re-entry after an exit.
   - Enter only when |fair - mid| >= 3c, 300 < seconds_left <= 840, and 10c <= fair <= 90c.
   - Entry crosses the market: buy YES at the ask (fair > mid) or buy NO at 100 - YES bid (fair < mid).
-  - Exit crossing the market once |fair - mid| <= 0.5c after at least 60 s held; otherwise hold
-    to settlement.
+  - Exit crossing the market once |fair - mid| <= 0.5c after at least 60 s held (whether the market
+    caught up to fair, or fair fell to meet the market); otherwise hold to settlement.
+  - No new entry for 60 s after the BRTI feed (re)connects (the 60 s average is rebuilding).
 Every decision is logged to data/value_events.csv and printed.
 
 Run:  python3 value_bot.py            (live, every window until Ctrl-C)
@@ -35,7 +36,9 @@ import requests
 from brti_feeds import BRTI, iso_ts, run_brti
 from kalshi_client import API_PREFIX, REST_BASE, KalshiREST, signed_headers
 
-SIZE = 1
+SIZE = 10
+BAL_USE = 0.9                     # never spend more than 90% of the balance on one entry
+RECONNECT_WAIT_S = 60
 EDGE_MIN_C = 3.0
 ENTRY_MIN_S, ENTRY_MAX_S = 300, 840
 FAIR_MIN, FAIR_MAX = 10.0, 90.0
@@ -126,13 +129,13 @@ class Orders:
         d["_http_status"] = r.status_code
         return d
 
-    def ioc(self, ticker: str, yes_side: str, yes_price: float, xi: int) -> dict:
+    def ioc(self, ticker: str, yes_side: str, yes_price: float, xi: int, count: int) -> dict:
         """Cross the market: yes_side 'bid' buys YES at <= price, 'ask' sells YES (= buys NO) at >= price."""
         cid = str(uuid.uuid4())
         if DRY:
             return {"_http_status": 201, "dry": True, "_cid": cid}
         body = {"ticker": ticker, "client_order_id": cid, "side": yes_side,
-                "count": f"{SIZE:.2f}", "price": f"{yes_price:.4f}", "time_in_force": "immediate_or_cancel",
+                "count": f"{count:.2f}", "price": f"{yes_price:.4f}", "time_in_force": "immediate_or_cancel",
                 "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi}
         d = self._req("POST", "/portfolio/events/orders", body)
         d["_cid"] = cid
@@ -186,7 +189,7 @@ def fair_value(brti: BRTI, mins: Minutes, K: float, left: float, mid_c: float | 
         avg60 = brti.avg60 if brti.avg60 is not None and brti.avg_n >= 30 else None
     drift = (live - avg60) if avg60 is not None else 0.0
     drift_adj = 0.5 * max(-sigma, min(sigma, drift))
-    denom = sigma * math.sqrt((left - 40) / 20)
+    denom = sigma * math.sqrt((left - 40) / 60)
     z = (live + drift_adj - K) / denom
     model_c = 100 * NORM.cdf(z)
     fair_c = model_c if mid_c is None else (1 - SHRINK) * model_c + SHRINK * mid_c
@@ -224,9 +227,10 @@ async def main():
                     w = st["windows"][p["ticker"]]
                     held = w.get("held_side")
                     pay = (100 if held == "YES" and res == "yes" else 100 if held == "NO" and res == "no" else 0)
-                    pnl = pay - w["entry_c"] - w["entry_fee_c"]
+                    q = w.get("qty", 1)
+                    pnl = q * (pay - w["entry_c"]) - w["entry_fee_c"] + w.get("realised_c", 0.0)
                     w["result"], w["pnl_c"] = res, pnl
-                    log(f"SETTLED {p['ticker']} result {res.upper()} | held {held} @ {w['entry_c']:.0f}c -> "
+                    log(f"SETTLED {p['ticker']} result {res.upper()} | held {q:g} {held} @ {w['entry_c']:.0f}c -> "
                         f"{pay}c | P&L {pnl:+.1f}c (incl. fee)")
                     event({"time": now_s(), "ticker": p["ticker"], "action": "SETTLE", "side": held,
                            "price_c": pay, "pnl_c": round(pnl, 2), "result": res})
@@ -255,7 +259,7 @@ async def main():
                     px = [float(x["yes_price_dollars"]) for x in fl if (x["side"] == "yes" and x["action"] == "buy") == (side == "YES")]
                     entry_c = (100 * px[0] if side == "YES" else 100 * (1 - px[0])) if px else 50.0
                     w.update(entered=True, held_side=side, entry_c=entry_c, entry_t=time.time() - MIN_HOLD_S,
-                             entry_fee_c=taker_fee_c(entry_c))
+                             entry_fee_c=taker_fee_c(entry_c) * abs(held), qty=abs(held))
                     if not any(p["ticker"] == t for p in st["pending"]):
                         st["pending"].append({"ticker": t})
                     save_state(st)
@@ -288,31 +292,39 @@ async def main():
             if fv and mid_c is not None:
                 edge = fv["fair_c"] - mid_c
                 # ---------- ENTRY ----------
-                if (not w["entered"] and ENTRY_MIN_S < left <= ENTRY_MAX_S
+                warm = time.time() - brti.connected_at >= RECONNECT_WAIT_S
+                if (not w["entered"] and warm and ENTRY_MIN_S < left <= ENTRY_MAX_S
                         and FAIR_MIN <= fv["fair_c"] <= FAIR_MAX and abs(edge) >= EDGE_MIN_C):
                     side = "YES" if edge > 0 else "NO"
                     if side == "YES":
                         price_c, yes_side, yes_px = 100 * ya, "bid", ya
                     else:
                         price_c, yes_side, yes_px = 100 * (1 - yb), "ask", yb
-                    r = await asyncio.to_thread(od.ioc, t, yes_side, yes_px, xi)
-                    n, cost_c, fee_c = (SIZE, price_c * SIZE, taker_fee_c(price_c)) if DRY else \
+                    bal_c = 100 * float(await asyncio.to_thread(rest.balance))
+                    want = min(SIZE, int(BAL_USE * bal_c // (price_c + taker_fee_c(price_c) + 1)))
+                    if want < 1:
+                        log(f"SKIP entry {side} @ {price_c:.0f}c: balance ${bal_c/100:.2f} too low")
+                        w["entered"] = True
+                        await asyncio.sleep(1)
+                        continue
+                    r = await asyncio.to_thread(od.ioc, t, yes_side, yes_px, xi, want)
+                    n, cost_c, fee_c = (want, price_c * want, taker_fee_c(price_c) * want) if DRY else \
                         await asyncio.to_thread(order_fill, rest, t, r["_cid"])
                     filled = n > 0
                     pos = n if side == "YES" else -n
                     if filled and cost_c:   # Kalshi reports the cost in the outcome bought (YES or NO price)
                         price_c = cost_c / n
-                    log(f"ENTRY {side} @ {price_c:.1f}c | fair {fv['fair_c']:.1f}c (model {fv['model_c']:.1f}c) "
+                    log(f"ENTRY {side} {n:g}/{want} @ {price_c:.1f}c | fair {fv['fair_c']:.1f}c (model {fv['model_c']:.1f}c) "
                         f"vs mid {mid_c:.1f}c = edge {edge:+.1f}c | z {fv['z']:+.2f} | {left:.0f}s left | "
                         f"http {r.get('_http_status')} | {'FILLED' if filled else 'NOT FILLED'} pos {pos:+g}")
                     event({"time": now_s(), "ticker": t, "action": "ENTRY", "side": side, "price_c": round(price_c, 1),
                            "fair_c": round(fv["fair_c"], 2), "model_c": round(fv["model_c"], 2),
                            "mid_c": round(mid_c, 1), "edge_c": round(edge, 2), "z": round(fv["z"], 3),
-                           "sigma": round(fv["sigma"], 2), "left_s": round(left), "filled": filled,
+                           "sigma": round(fv["sigma"], 2), "left_s": round(left), "filled": filled, "qty": n,
                            "http": r.get("_http_status")})
                     if filled:
                         w.update(entered=True, held_side=side, entry_c=price_c, entry_t=time.time(),
-                                 entry_fee_c=fee_c)
+                                 entry_fee_c=fee_c, qty=n)
                         st["pending"].append({"ticker": t})
                         save_state(st)
                 # ---------- EXIT (fair converged to mid) ----------
@@ -323,22 +335,28 @@ async def main():
                         price_c, yes_side, yes_px = 100 * yb, "ask", yb          # sell YES at the bid
                     else:
                         price_c, yes_side, yes_px = 100 * (1 - ya), "bid", ya    # sell NO at 100 - YES ask
-                    r = await asyncio.to_thread(od.ioc, t, yes_side, yes_px, xi)
-                    n, cost_c, fee_c = (SIZE, price_c * SIZE, taker_fee_c(price_c)) if DRY else \
+                    q = int(round(w.get("qty", 1)))
+                    r = await asyncio.to_thread(od.ioc, t, yes_side, yes_px, xi, q)
+                    n, cost_c, fee_c = (q, (100 - price_c) * q, taker_fee_c(price_c) * q) if DRY else \
                         await asyncio.to_thread(order_fill, rest, t, r["_cid"])
-                    flat = n > 0
-                    if flat and cost_c:     # closing buys the other outcome: we receive 100 - its price
+                    if n > 0 and cost_c:     # closing buys the other outcome: we receive 100 - its price
                         price_c = 100 - cost_c / n
-                    pnl = price_c - w["entry_c"] - w["entry_fee_c"] - (fee_c if flat else taker_fee_c(price_c))
-                    log(f"EXIT {side} @ {price_c:.1f}c (fair {fv['fair_c']:.1f}c ~ mid {mid_c:.1f}c) | "
+                    # realised P&L on the n contracts sold (entry fee charged pro rata)
+                    efee_each = w["entry_fee_c"] / max(w.get("qty", 1), 1e-9)
+                    pnl = n * (price_c - w["entry_c"] - efee_each) - fee_c
+                    w["realised_c"] = w.get("realised_c", 0.0) + pnl
+                    w["entry_fee_c"] -= efee_each * n
+                    w["qty"] = w.get("qty", 1) - n
+                    flat = n > 0 and w["qty"] < 1e-9
+                    log(f"EXIT {side} {n:g}/{q} @ {price_c:.1f}c (fair {fv['fair_c']:.1f}c ~ mid {mid_c:.1f}c) | "
                         f"entry {w['entry_c']:.1f}c | P&L {pnl:+.1f}c incl. fees | http {r.get('_http_status')} | "
-                        f"{'FLAT' if flat else 'NOT FILLED, still holding'}")
+                        f"{'FLAT' if flat else 'still holding ' + format(w['qty'], 'g')}")
                     event({"time": now_s(), "ticker": t, "action": "EXIT", "side": side, "price_c": round(price_c, 1),
                            "fair_c": round(fv["fair_c"], 2), "mid_c": round(mid_c, 1), "edge_c": round(edge, 2),
                            "z": round(fv["z"], 3), "left_s": round(left), "pnl_c": round(pnl, 2), "filled": flat,
                            "http": r.get("_http_status")})
                     if flat:
-                        w.update(exited=True, pnl_c=pnl)
+                        w.update(exited=True, pnl_c=w["realised_c"])
                         st["pending"] = [p for p in st["pending"] if p["ticker"] != t]
                         save_state(st)
         except Exception as e:
