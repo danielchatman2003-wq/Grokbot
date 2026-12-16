@@ -128,12 +128,29 @@ class Orders:
 
     def ioc(self, ticker: str, yes_side: str, yes_price: float, xi: int) -> dict:
         """Cross the market: yes_side 'bid' buys YES at <= price, 'ask' sells YES (= buys NO) at >= price."""
+        cid = str(uuid.uuid4())
         if DRY:
-            return {"_http_status": 201, "dry": True}
-        body = {"ticker": ticker, "client_order_id": str(uuid.uuid4()), "side": yes_side,
+            return {"_http_status": 201, "dry": True, "_cid": cid}
+        body = {"ticker": ticker, "client_order_id": cid, "side": yes_side,
                 "count": f"{SIZE:.2f}", "price": f"{yes_price:.4f}", "time_in_force": "immediate_or_cancel",
                 "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi}
-        return self._req("POST", "/portfolio/events/orders", body)
+        d = self._req("POST", "/portfolio/events/orders", body)
+        d["_cid"] = cid
+        return d
+
+
+def order_fill(rest: KalshiREST, ticker: str, client_id: str) -> tuple[float, float, float]:
+    """(contracts filled, fill cost in cents, taker fee in cents) for our order, read from Kalshi's
+    order record (the positions endpoint can lag by a second, the order record does not)."""
+    for _ in range(10):
+        for o in rest._get("/portfolio/orders", {"ticker": ticker, "limit": 20}).get("orders", []):
+            if o.get("client_order_id") == client_id and o.get("status") != "resting":
+                n = float(o.get("fill_count_fp") or 0)
+                cost = 100 * (float(o.get("taker_fill_cost_dollars") or 0) + float(o.get("maker_fill_cost_dollars") or 0))
+                fee = 100 * (float(o.get("taker_fees_dollars") or 0) + float(o.get("maker_fees_dollars") or 0))
+                return n, cost, fee
+        time.sleep(0.3)
+    return 0.0, 0.0, 0.0
 
 
 def load_state() -> dict:
@@ -228,6 +245,21 @@ async def main():
             xi = int(m.get("exchange_index", -1) or -1)
             left = iso_ts(m["close_time"]) - time.time()
             w = st["windows"].setdefault(t, {"entered": False, "exited": False})
+            if not w["entered"] and not DRY and (not w.get("checked") or int(time.time()) % 5 == 0):
+                w["checked"] = True
+                held = await asyncio.to_thread(rest.position, t)
+                if abs(held) > 1e-9:
+                    # we already hold something here (e.g. after a restart): adopt it, never add to it
+                    fl = (await asyncio.to_thread(rest._get, "/portfolio/fills", {"ticker": t, "limit": 50})).get("fills", [])
+                    side = "YES" if held > 0 else "NO"
+                    px = [float(x["yes_price_dollars"]) for x in fl if (x["side"] == "yes" and x["action"] == "buy") == (side == "YES")]
+                    entry_c = (100 * px[0] if side == "YES" else 100 * (1 - px[0])) if px else 50.0
+                    w.update(entered=True, held_side=side, entry_c=entry_c, entry_t=time.time() - MIN_HOLD_S,
+                             entry_fee_c=taker_fee_c(entry_c))
+                    if not any(p["ticker"] == t for p in st["pending"]):
+                        st["pending"].append({"ticker": t})
+                    save_state(st)
+                    log(f"ADOPTED existing position {held:+g} ({side} @ {entry_c:.1f}c) in {t}: no new entry this window")
 
             book = await asyncio.to_thread(rest.top_of_book, t)
             yb, ya = book["yes_bid"], book["yes_ask"]
@@ -264,8 +296,12 @@ async def main():
                     else:
                         price_c, yes_side, yes_px = 100 * (1 - yb), "ask", yb
                     r = await asyncio.to_thread(od.ioc, t, yes_side, yes_px, xi)
-                    pos = 0.0 if DRY else await asyncio.to_thread(rest.position, t)
-                    filled = DRY or (side == "YES" and pos > 0) or (side == "NO" and pos < 0)
+                    n, cost_c, fee_c = (SIZE, price_c * SIZE, taker_fee_c(price_c)) if DRY else \
+                        await asyncio.to_thread(order_fill, rest, t, r["_cid"])
+                    filled = n > 0
+                    pos = n if side == "YES" else -n
+                    if filled and cost_c:   # Kalshi reports the cost in the outcome bought (YES or NO price)
+                        price_c = cost_c / n
                     log(f"ENTRY {side} @ {price_c:.1f}c | fair {fv['fair_c']:.1f}c (model {fv['model_c']:.1f}c) "
                         f"vs mid {mid_c:.1f}c = edge {edge:+.1f}c | z {fv['z']:+.2f} | {left:.0f}s left | "
                         f"http {r.get('_http_status')} | {'FILLED' if filled else 'NOT FILLED'} pos {pos:+g}")
@@ -276,7 +312,7 @@ async def main():
                            "http": r.get("_http_status")})
                     if filled:
                         w.update(entered=True, held_side=side, entry_c=price_c, entry_t=time.time(),
-                                 entry_fee_c=taker_fee_c(price_c))
+                                 entry_fee_c=fee_c)
                         st["pending"].append({"ticker": t})
                         save_state(st)
                 # ---------- EXIT (fair converged to mid) ----------
@@ -288,9 +324,12 @@ async def main():
                     else:
                         price_c, yes_side, yes_px = 100 * (1 - ya), "bid", ya    # sell NO at 100 - YES ask
                     r = await asyncio.to_thread(od.ioc, t, yes_side, yes_px, xi)
-                    pos = 0.0 if DRY else await asyncio.to_thread(rest.position, t)
-                    flat = DRY or abs(pos) < 1e-9
-                    pnl = price_c - w["entry_c"] - w["entry_fee_c"] - taker_fee_c(price_c)
+                    n, cost_c, fee_c = (SIZE, price_c * SIZE, taker_fee_c(price_c)) if DRY else \
+                        await asyncio.to_thread(order_fill, rest, t, r["_cid"])
+                    flat = n > 0
+                    if flat and cost_c:     # closing buys the other outcome: we receive 100 - its price
+                        price_c = 100 - cost_c / n
+                    pnl = price_c - w["entry_c"] - w["entry_fee_c"] - (fee_c if flat else taker_fee_c(price_c))
                     log(f"EXIT {side} @ {price_c:.1f}c (fair {fv['fair_c']:.1f}c ~ mid {mid_c:.1f}c) | "
                         f"entry {w['entry_c']:.1f}c | P&L {pnl:+.1f}c incl. fees | http {r.get('_http_status')} | "
                         f"{'FLAT' if flat else 'NOT FILLED, still holding'}")
