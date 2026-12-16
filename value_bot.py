@@ -344,6 +344,21 @@ async def main():
                     else:
                         price_c, yes_side, yes_px = 100 * (1 - ya), "bid", ya    # sell NO at 100 - YES ask
                     q = int(round(w.get("qty", 1)))
+                    if not DRY:
+                        # sell only what Kalshi says we really hold on that side (it may have been
+                        # closed by hand in the app); selling more would open the opposite side
+                        real = await asyncio.to_thread(rest.position, t)
+                        real_q = int(round(real if side == "YES" else -real))
+                        if real_q < q:
+                            log(f"position check: bot thinks {q} {side}, Kalshi shows {real:+g}; selling {max(real_q, 0)}")
+                            q = max(real_q, 0)
+                        if q == 0:
+                            w.update(exited=True, qty=0, pnl_c=w.get("realised_c", 0.0))
+                            st["pending"] = [p for p in st["pending"] if p["ticker"] != t]
+                            save_state(st)
+                            log(f"EXIT skipped: no {side} left on Kalshi (closed outside the bot)")
+                            await asyncio.sleep(1)
+                            continue
                     r = await asyncio.to_thread(od.ioc, t, yes_side, yes_px, xi, q)
                     n, cost_c, fee_c = (q, (100 - price_c) * q, taker_fee_c(price_c) * q) if DRY else \
                         await asyncio.to_thread(order_fill, rest, t, r["_cid"])
