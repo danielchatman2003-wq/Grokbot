@@ -14,6 +14,7 @@ Rules (one window at a time):
   - Entry crosses the market: buy YES at the ask (fair > mid) or buy NO at 100 - YES bid (fair < mid).
   - Exit crossing the market once |fair - mid| <= 0.5c after at least 60 s held (whether the market
     caught up to fair, or fair fell to meet the market); otherwise hold to settlement.
+  - Only buy WITH the direction: YES only while BRTI is above the strike, NO only while below.
   - No new entry for 60 s after the BRTI feed (re)connects (the 60 s average is rebuilding).
 Every decision is logged to data/value_events.csv and printed.
 
@@ -296,6 +297,13 @@ async def main():
                 if (not w["entered"] and warm and ENTRY_MIN_S < left <= ENTRY_MAX_S
                         and FAIR_MIN <= fv["fair_c"] <= FAIR_MAX and abs(edge) >= EDGE_MIN_C):
                     side = "YES" if edge > 0 else "NO"
+                    leader = "YES" if fv["dist"] > 0 else "NO"
+                    if side != leader:
+                        # the cheap side is the one BTC is losing: never bet against the direction
+                        if int(time.time()) % 30 == 0:
+                            log(f"SKIP {side} sale ({edge:+.1f}c): BTC {fv['dist']:+.2f} vs strike favours {leader}")
+                        await asyncio.sleep(1)
+                        continue
                     if side == "YES":
                         price_c, yes_side, yes_px = 100 * ya, "bid", ya
                     else:
