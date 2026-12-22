@@ -31,7 +31,7 @@ ESPN_EVENT = sys.argv[sys.argv.index("--espn-event") + 1] if "--espn-event" in s
 TEAMS = ("Delaware", "Miami (OH)")
 SIZE = 1
 MAX_INV = 2
-SWEEP_WINDOW_S, SWEEP_N = 2.0, 2500        # taker contracts on one side within 2 s = sweep
+SWEEP_WINDOW_S, SWEEP_N = 2.0, 6000        # taker contracts on one side within 2 s = sweep (this game trades heavily)
 JUMP_C, JUMP_WINDOW_S = 2.0, 3.0
 PAUSE_JUMP_S, PAUSE_SWEEP_S, PAUSE_PLAY_S = 15.0, 8.0, 12.0
 OPEN_MIN, OPEN_MAX = 10.0, 90.0
