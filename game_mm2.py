@@ -33,7 +33,7 @@ SIZE = 1
 MAX_INV = 2
 SWEEP_WINDOW_S, SWEEP_N = 2.0, 6000        # taker contracts on one side within 2 s = sweep (this game trades heavily)
 JUMP_C, JUMP_WINDOW_S = 2.0, 3.0
-PAUSE_JUMP_S, PAUSE_SWEEP_S, PAUSE_PLAY_S = 15.0, 8.0, 12.0
+PAUSE_JUMP_S, PAUSE_SWEEP_S, PAUSE_SCORE_S = 6.0, 4.0, 8.0
 OPEN_MIN, OPEN_MAX = 10.0, 90.0
 TICK_S = 0.2
 HOLD_MAX_S = 60.0           # inventory older than this is sold by crossing the spread
@@ -243,9 +243,9 @@ async def run_espn(st: State):
                            "clock": status.get("displayClock", ""), "state": status.get("type", {}).get("state"),
                            "text": (lp.get("text") or "")[:90], "espn_wp_home": wp}
                 if last_key is not None and key != last_key:
-                    big = scores != last_key[0] or sit.get("possession") != last_key[2]
-                    st.pause(["bid", "ask"], PAUSE_PLAY_S * (2 if big else 1),
-                             f"ESPN {'SCORE/POSSESSION CHANGE' if big else 'new play'}: {st.game['text']}")
+                    # ESPN lags the TV, so ordinary plays don't pause us; scores/possession changes do, briefly
+                    if scores != last_key[0] or sit.get("possession") != last_key[2]:
+                        st.pause(["bid", "ask"], PAUSE_SCORE_S, f"ESPN SCORE/POSSESSION CHANGE: {st.game['text']}")
                 elif last_key is None:
                     log(f"ESPN live: {scores} Q{st.game['period']} {st.game['clock']} | last play: {st.game['text']}")
                 last_key = key
