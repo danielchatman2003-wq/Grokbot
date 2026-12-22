@@ -67,9 +67,13 @@ class Book:
         self.mids = deque()            # (t, mid)
         self.ready = False
 
-    def best(self):
-        yb = max((p for p, s in self.yes.items() if s > 1e-9), default=None)
-        nb = max((p for p, s in self.no.items() if s > 1e-9), default=None)
+    def best(self, my_bid=None, my_ask=None, my_n=0.0):
+        """Best YES bid / ask, leaving out our own resting quotes so we never step over ourselves."""
+        def own(p, mine):
+            return my_n if mine is not None and abs(p - mine) < 1e-6 else 0.0
+        yb = max((p for p, s in self.yes.items() if s - own(p, my_bid) > 1e-9), default=None)
+        my_no = None if my_ask is None else round(1 - my_ask, 4)
+        nb = max((p for p, s in self.no.items() if s - own(p, my_no) > 1e-9), default=None)
         ya = None if nb is None else round(1 - nb, 4)
         return yb, ya
 
@@ -347,7 +351,8 @@ async def main():
             b = st.book
             if not b.ready:
                 continue
-            yb, ya = b.best()
+            mb, ma = st.orders["bid"], st.orders["ask"]
+            yb, ya = b.best(mb and mb["price"], ma and ma["price"], float(SIZE))
             if yb is None or ya is None:
                 continue
             mid = 50 * (yb + ya)
@@ -417,7 +422,24 @@ async def main():
                     f"fair YES {fair if fair is None else round(100 * fair, 1)}c | {left:.0f}s left"
                     + (f" | out: {danger}" if danger else ""))
     finally:
-        r1 = await od.cancel_all()
+        for _ in range(4):
+            r1 = await od.cancel_all()
+            rr = await od.get("/portfolio/orders", {"ticker": TICKER, "status": "resting"})
+            if not rr.get("orders"):
+                break
+            await asyncio.sleep(0.5)
+        await asyncio.sleep(1.5)                       # Kalshi's position lags fills
+        left_pos = float(rest.position(TICKER))
+        if left_pos and not DRY and time.time() < close_ts - 2:
+            b = rest.top_of_book(TICKER)
+            if left_pos > 0 and b["yes_bid"]:
+                r2 = await od.ioc("ask", b["yes_bid"], int(round(left_pos)))
+            elif left_pos < 0 and b["yes_ask"]:
+                r2 = await od.ioc("bid", b["yes_ask"], int(round(-left_pos)))
+            else:
+                r2 = {}
+            log(f"FLATTEN leftover {left_pos:+g} at the touch: http {r2.get('_http_status')}")
+            await asyncio.sleep(1.5)
         log(f"final cancel-all http {r1.get('_http_status')} | pos {rest.position(TICKER):+g} | balance ${rest.balance()}")
         for t in tasks:
             t.cancel()
