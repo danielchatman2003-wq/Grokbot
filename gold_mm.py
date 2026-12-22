@@ -268,8 +268,18 @@ async def run_gold(st: State, g: Gold, open_ts: float):
                 while g.mids and now - g.mids[0][0] > GOLD_MOVE_WINDOW_S:
                     g.mids.popleft()
                 if g.open_mid is None and now >= open_ts:
-                    g.open_mid = mid
-                    log(f"GOLD window open: PAXG {mid:.2f} = strike reference")
+                    if now - open_ts > 5:
+                        # started late: take PAXG's 1-min candle at the window open as the reference
+                        async with s.get("https://api.exchange.coinbase.com/products/PAXG-USD/candles",
+                                         params={"granularity": 60, "start": int(open_ts) - 60,
+                                                 "end": int(open_ts) + 60}) as r:
+                            cs = await r.json(content_type=None)
+                        at = [c for c in cs if int(c[0]) == int(open_ts) - 60] or sorted(cs)[:1]
+                        g.open_mid = float(at[0][4]) if at else mid
+                        log(f"GOLD window open (late start): PAXG {g.open_mid:.2f} from the open candle = strike reference")
+                    else:
+                        g.open_mid = mid
+                        log(f"GOLD window open: PAXG {mid:.2f} = strike reference")
                 mv = mid - g.mids[0][1]
                 if g.sig_per_rt_s and abs(mv) >= GOLD_MOVE_SIGMAS * g.sig_per_rt_s * math.sqrt(GOLD_MOVE_WINDOW_S):
                     st.pause(["bid", "ask"], PAUSE_GOLD_S, f"GOLD moved {mv:+.2f} in {GOLD_MOVE_WINDOW_S:.0f}s")
