@@ -1,13 +1,13 @@
-"""Live market maker for one Kalshi gold 15-minute market, with a live gold feed (Coinbase PAXG).
+"""Live market maker for one Kalshi gold 15-minute market, with the real Pyth gold feed.
 
 What it adds over game_mm.py, to cut adverse selection:
   1. Kalshi WebSocket: order book, every trade and our fills pushed live (no 1 s REST polling).
   2. Sweep detection: big taker buying/selling in the last 2 s pulls the side about to be hit at once.
   3. Jump pull: mid moves >= 2c within 3 s -> pull both sides and pause.
   4. Front of queue: when the spread is >= 2c, quote one tick inside (bid+1 / ask-1) instead of joining.
-  5. Live gold (Coinbase PAXG-USD, 1 s): fair value YES = P(gold finishes >= strike) from the PAXG move
-     since the window opened and PAXG's 1-min volatility. Opening quotes need >= 1c edge vs that fair
-     value; a 2-sigma PAXG move in 3 s pulls both sides. No new positions in the last minute.
+  5. Real feed: Kalshi's Pyth stream (pyth_feed.py), the exact price this market settles on, ~1/s.
+     Fair value YES = P(gold finishes >= strike) from (Pyth now - strike) and Pyth's own volatility. Opening quotes need >= 1c edge vs that fair
+     value; a 2-sigma Pyth move in 3 s pulls both sides. No new positions in the last minute.
   6. Thin markets: inventory is only crossed out when the spread is <= 3c; otherwise the reducing
      quote sits one tick inside the spread.
 Still: 1 contract, post-only, inventory cap 2 (at the cap only the reducing side is quoted), no new
@@ -29,6 +29,7 @@ import aiohttp
 import websockets
 
 from kalshi_client import API_PREFIX, REST_BASE, WS_URL, KalshiREST, signed_headers
+from pyth_feed import PythFeed
 
 TICKER = next((a for a in sys.argv[1:] if a.startswith("KX")), None)
 if not TICKER:
@@ -41,7 +42,9 @@ MAX_INV = 2
 SWEEP_WINDOW_S, SWEEP_N = 2.0, 2500        # gold trades steadily: 2,500 taker contracts in 2 s is a sweep
 JUMP_C, JUMP_WINDOW_S = 3.0, 3.0
 PAUSE_JUMP_S, PAUSE_SWEEP_S, PAUSE_GOLD_S = 6.0, 4.0, 6.0
-GOLD_MOVE_WINDOW_S, GOLD_MOVE_SIGMAS = 3.0, 2.0   # PAXG move of 2 sigma within 3 s pulls both sides
+PYTH_SYMBOL, SEED_PRODUCT = "Metal.XAU/USD", "PAXG-USD"
+SIG_FLOOR, MOVE_FLOOR = 0.05, 0.15            # per-minute vol floor ($); smallest move ($) that pulls quotes
+GOLD_MOVE_WINDOW_S, GOLD_MOVE_SIGMAS = 3.0, 2.0   # Pyth move of 2 sigma (and >= MOVE_FLOOR) within 3 s pulls both sides
 EDGE_C = 1.0                 # only bid at least 1c under our fair value, only offer 1c over it
 STOP_S = 60                  # no new positions in the last minute
 OPEN_MIN, OPEN_MAX = 10.0, 90.0
@@ -228,8 +231,7 @@ async def run_ws(rest: KalshiREST, st: State):
 
 
 class Gold:
-    """Live gold proxy: Coinbase PAXG-USD mid (1 PAXG = 1 oz gold). Pyth, which Kalshi settles on,
-    now needs an API key, so we use PAXG *changes*: dist = strike + (PAXG now - PAXG at window open) - strike."""
+    """Feed state: mid = latest Pyth price, open_mid = the strike, sig_per_rt_s = volatility per sqrt(second)."""
     def __init__(self):
         self.mid = None
         self.mids = deque()          # (t, mid) last few seconds, for move pulls
@@ -243,55 +245,53 @@ class Gold:
         return 0.5 * (1 + math.erf(z / math.sqrt(2))), z
 
 
-async def run_gold(st: State, g: Gold, open_ts: float):
+async def run_gold(st: State, g: Gold, open_ts: float, rest: KalshiREST):
+    """Real feed: Kalshi's Pyth stream (the exact price this market settles on), ~1 update/s.
+    Fair value = P(Pyth at close >= strike) from (Pyth now - strike) and Pyth's own volatility.
+    Coinbase 1-min candles only seed the volatility until ~5 min of Pyth prints exist."""
     import os, ssl
+    feed = PythFeed(PYTH_SYMBOL)
+    ftask = asyncio.create_task(feed.run(rest, log))
     ctx = ssl.create_default_context(cafile="/root/.ccr/ca-bundle.crt" if os.path.exists("/root/.ccr/ca-bundle.crt") else None)
-    errs = 0
-    last_vol = 0.0
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4), trust_env=True,
-                                     connector=aiohttp.TCPConnector(ssl=ctx)) as s:
-        while True:
-            try:
-                now = time.time()
-                if now - last_vol > 300:
-                    async with s.get("https://api.exchange.coinbase.com/products/PAXG-USD/candles",
-                                     params={"granularity": 60}) as r:
-                        cs = await r.json(content_type=None)
-                    closes = [c[4] for c in sorted(cs[:120])]
-                    rets = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
-                    if len(rets) > 20:
-                        sd = statistics.pstdev(rets)
-                        g.sig_per_rt_s = max(sd, 0.05) / math.sqrt(60)
-                        log(f"GOLD vol: {sd:.2f} $/min from {len(rets)} PAXG 1-min candles")
-                    last_vol = now
-                async with s.get("https://api.exchange.coinbase.com/products/PAXG-USD/ticker") as r:
-                    tk = await r.json(content_type=None)
-                mid = (float(tk["bid"]) + float(tk["ask"])) / 2
-                g.mid = mid
-                g.mids.append((now, mid))
-                while g.mids and now - g.mids[0][0] > GOLD_MOVE_WINDOW_S:
-                    g.mids.popleft()
-                if g.open_mid is None and now >= open_ts:
-                    if now - open_ts > 5:
-                        # started late: take PAXG's 1-min candle at the window open as the reference
-                        async with s.get("https://api.exchange.coinbase.com/products/PAXG-USD/candles",
-                                         params={"granularity": 60, "start": int(open_ts) - 60,
-                                                 "end": int(open_ts) + 60}) as r:
+    seed, last_seed, last_strike_try, errs = None, 0.0, 0.0, 0
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4), trust_env=True,
+                                         connector=aiohttp.TCPConnector(ssl=ctx)) as s:
+            while True:
+                try:
+                    now = time.time()
+                    if now - last_seed > 600:
+                        async with s.get(f"https://api.exchange.coinbase.com/products/{SEED_PRODUCT}/candles",
+                                         params={"granularity": 60}) as r:
                             cs = await r.json(content_type=None)
-                        at = [c for c in cs if int(c[0]) == int(open_ts) - 60] or sorted(cs)[:1]
-                        g.open_mid = float(at[0][4]) if at else mid
-                        log(f"GOLD window open (late start): PAXG {g.open_mid:.2f} from the open candle = strike reference")
-                    else:
-                        g.open_mid = mid
-                        log(f"GOLD window open: PAXG {mid:.2f} = strike reference")
-                mv = mid - g.mids[0][1]
-                if g.sig_per_rt_s and abs(mv) >= GOLD_MOVE_SIGMAS * g.sig_per_rt_s * math.sqrt(GOLD_MOVE_WINDOW_S):
-                    st.pause(["bid", "ask"], PAUSE_GOLD_S, f"GOLD moved {mv:+.2f} in {GOLD_MOVE_WINDOW_S:.0f}s")
-            except Exception as e:
-                errs += 1
-                if errs in (1, 10) or errs % 60 == 0:
-                    log(f"GOLD feed error #{errs}: {str(e)[:80]}")
-            await asyncio.sleep(1)
+                        closes = [c[4] for c in sorted(cs[:120])]
+                        rets = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+                        if len(rets) > 20:
+                            seed = max(statistics.pstdev(rets), SIG_FLOOR) / math.sqrt(60)
+                        last_seed = now
+                    pv = feed.vol_per_rt_s()
+                    g.sig_per_rt_s = max(pv, SIG_FLOOR / math.sqrt(60)) if pv else seed
+                    if feed.value is not None:
+                        g.mid = feed.value
+                    # strike = Pyth at the window open, published by Kalshi as floor_strike
+                    if g.open_mid is None and now >= open_ts and now - last_strike_try > 3:
+                        last_strike_try = now
+                        k = (await asyncio.to_thread(rest._get, f"/markets/{TICKER}")).get("market", {}).get("floor_strike")
+                        if k:
+                            g.open_mid = float(k)
+                            log(f"STRIKE {g.open_mid} (Kalshi) | Pyth {PYTH_SYMBOL} now {feed.value}")
+                    mv = feed.move(GOLD_MOVE_WINDOW_S)
+                    if g.sig_per_rt_s and abs(mv) >= max(MOVE_FLOOR, GOLD_MOVE_SIGMAS * g.sig_per_rt_s * math.sqrt(GOLD_MOVE_WINDOW_S)):
+                        st.pause(["bid", "ask"], PAUSE_GOLD_S, f"Pyth moved {mv:+g} in {GOLD_MOVE_WINDOW_S:.0f}s")
+                    if feed.t and now - feed.t > 10:
+                        g.mid = None            # stale feed: fair value unavailable, so no new positions
+                except Exception as e:
+                    errs += 1
+                    if errs in (1, 10) or errs % 60 == 0:
+                        log(f"feed error #{errs}: {str(e)[:80]}")
+                await asyncio.sleep(0.25)
+    finally:
+        ftask.cancel()
 
 
 def game_dangerous(g: dict) -> str | None:
@@ -314,7 +314,7 @@ async def main():
     r0 = await od.cancel_all()
     log(f"{'DRY RUN' if DRY else 'LIVE'} {TICKER} (YES = {m.get('yes_sub_title')}) | size {SIZE} | cap {MAX_INV} | start pos {st.pos:+g} | "
         f"cancel-all http {r0.get('_http_status')}")
-    tasks = [asyncio.create_task(run_ws(rest, st)), asyncio.create_task(run_gold(st, gold, open_ts))]
+    tasks = [asyncio.create_task(run_ws(rest, st)), asyncio.create_task(run_gold(st, gold, open_ts, rest))]
     end = close_ts
     last_sync = last_status = 0.0
     last_post = {"bid": 0.0, "ask": 0.0}
@@ -418,7 +418,7 @@ async def main():
                 log(f"STATUS mid {mid:.1f} (bid {100*yb:.0f}/ask {100*ya:.0f}, spread {spread}c) | pos {st.pos:+g} | "
                     f"quotes bid {st.orders['bid'] and round(100*st.orders['bid']['price'])} "
                     f"ask {st.orders['ask'] and round(100*st.orders['ask']['price'])} | fills {st.fills} | "
-                    f"PAXG {gold.mid} (open {gold.open_mid}) z {gz if gz is None else round(gz, 2)} "
+                    f"Pyth {gold.mid} (strike {gold.open_mid}) z {gz if gz is None else round(gz, 2)} "
                     f"fair YES {fair if fair is None else round(100 * fair, 1)}c | {left:.0f}s left"
                     + (f" | out: {danger}" if danger else ""))
     finally:
