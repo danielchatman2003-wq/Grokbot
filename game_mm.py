@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timezone
 
 import aiohttp
 
@@ -30,7 +30,18 @@ REPOST_GRACE_S = 3.0
 
 
 def now_s() -> str:
-    return datetime.utcnow().strftime("%H:%M:%S")
+    return datetime.now(timezone.utc).strftime("%H:%M:%S")
+
+
+def retry(fn, *a, tries=8, **k):
+    """Kalshi answers 429 when we read too fast: back off and try again."""
+    for i in range(tries):
+        try:
+            return fn(*a, **k)
+        except Exception as e:
+            if i == tries - 1:
+                raise
+            time.sleep(0.5 * (i + 1))
 
 
 def log(msg: str) -> None:
@@ -90,10 +101,10 @@ def order_price(o: dict) -> float:
 
 async def main() -> None:
     rest = KalshiREST()
-    m = rest._get(f"/markets/{TICKER}", {})["market"]
+    m = retry(rest._get, f"/markets/{TICKER}", {})["market"]
     xi = int(m.get("exchange_index") if m.get("exchange_index") is not None else 0)
     log(f"LIVE market maker {TICKER} ({m.get('yes_sub_title')} = YES) | size {SIZE} | max inv {MAX_INV} | "
-        f"pull on {JUMP_C:.0f}c move in {JUMP_WINDOW_S:.0f}s | balance ${rest.balance()}")
+        f"pull on {JUMP_C:.0f}c move in {JUMP_WINDOW_S:.0f}s | balance ${retry(rest.balance)}")
     od = Orders(rest)
     await od.open()
     r0 = await od.cancel_all()
@@ -101,7 +112,9 @@ async def main() -> None:
     mids = deque()
     paused_until = 0.0
     last_post = {"bid": 0.0, "ask": 0.0}
-    seen = {x.get("trade_id") for x in rest._get("/portfolio/fills", {"ticker": TICKER, "limit": 200}).get("fills", [])}
+    seen = {x.get("trade_id") for x in retry(rest._get, "/portfolio/fills", {"ticker": TICKER, "limit": 200}).get("fills", [])}
+    loop_n = 0
+    fl = {"fills": []}
     cash_c = 0.0
     fees_c = 0.0
     end = time.time() + MINUTES * 60
@@ -109,17 +122,20 @@ async def main() -> None:
     try:
         while time.time() < end:
             try:
-                mk = await asyncio.to_thread(rest._get, f"/markets/{TICKER}", {})
-                if mk["market"].get("status") not in ("active", "open"):
-                    log(f"market status {mk['market'].get('status')}: stopping")
-                    break
+                loop_n += 1
+                if loop_n % 10 == 1:          # market status every ~10 s (fewer reads, no 429s)
+                    mk = await asyncio.to_thread(rest._get, f"/markets/{TICKER}", {})
+                    if mk["market"].get("status") not in ("active", "open"):
+                        log(f"market status {mk['market'].get('status')}: stopping")
+                        break
                 book = await asyncio.to_thread(rest.top_of_book, TICKER)
                 pos = await asyncio.to_thread(rest.position, TICKER)
                 rr = await asyncio.to_thread(rest._get, "/portfolio/orders", {"ticker": TICKER, "status": "resting"})
-                fl = await asyncio.to_thread(rest._get, "/portfolio/fills", {"ticker": TICKER, "limit": 50})
+                if loop_n % 2 == 0:
+                    fl = await asyncio.to_thread(rest._get, "/portfolio/fills", {"ticker": TICKER, "limit": 50})
             except Exception as e:
-                log(f"read error {e!r}")
-                await asyncio.sleep(1)
+                log(f"read error {str(e)[:80]}")
+                await asyncio.sleep(2)
                 continue
             yb, ya = book["yes_bid"], book["yes_ask"]
             if yb is None or ya is None:
@@ -191,7 +207,7 @@ async def main() -> None:
             await asyncio.sleep(1)
     finally:
         r1 = await od.cancel_all()
-        log(f"final cancel-all http {r1.get('_http_status')} | pos {rest.position(TICKER):+g} | balance ${rest.balance()}")
+        log(f"final cancel-all http {r1.get('_http_status')} | pos {retry(rest.position, TICKER):+g} | balance ${retry(rest.balance)}")
         await od.session.close()
 
 
