@@ -90,7 +90,15 @@ class Orders:
                               params={"market_ticker": ticker, "exchange_index": xi})
 
     async def cancel_all(self) -> dict:
-        return await self.req("DELETE", "/portfolio/events/orders")
+        """Cancel only orders on BTC 15-min markets (other bots may be quoting other markets)."""
+        rr = await self.req("GET", "/portfolio/orders", params={"status": "resting"})
+        n = 0
+        for o in rr.get("orders", []):
+            if o.get("ticker", "").startswith("KXBTC15M") and not DRY:
+                await self.req("DELETE", f"/portfolio/events/orders/{o['order_id']}",
+                               params={"market_ticker": o["ticker"], "exchange_index": 2})
+                n += 1
+        return {"_http_status": f"{n} cancelled"}
 
 
 async def main(ticker: str) -> None:
