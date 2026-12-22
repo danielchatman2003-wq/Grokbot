@@ -151,7 +151,9 @@ async def main() -> None:
                 seen.add(x.get("trade_id"))
                 n = float(x.get("count_fp") or 0)
                 yp = float(x.get("yes_price_dollars") or 0)
-                buy_yes = (x.get("side") == "yes") == (x.get("action") == "buy")
+                # book_side is Kalshi's YES-book side of our order: bid = we bought YES, ask = we sold YES
+                bs = x.get("book_side")
+                buy_yes = (bs == "bid") if bs in ("bid", "ask") else ((x.get("side") == "yes") == (x.get("action") == "buy"))
                 cash_c += (-1 if buy_yes else 1) * 100 * yp * n
                 fees_c += 100 * float(x.get("fee_cost") or 0)
                 log(f"FILL {'BOUGHT' if buy_yes else 'SOLD'} {n:g} YES @ {100*yp:.0f}c "
