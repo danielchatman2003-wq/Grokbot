@@ -36,6 +36,8 @@ JUMP_C, JUMP_WINDOW_S = 2.0, 3.0
 PAUSE_JUMP_S, PAUSE_SWEEP_S, PAUSE_PLAY_S = 15.0, 8.0, 12.0
 OPEN_MIN, OPEN_MAX = 10.0, 90.0
 TICK_S = 0.2
+HOLD_MAX_S = 60.0           # inventory older than this is sold by crossing the spread
+CROSS_EVERY_S = 10.0
 
 
 def now_s() -> str:
@@ -72,6 +74,8 @@ class State:
         self.fees_c = 0.0
         self.fills = 0
         self.last_fill_t = 0.0
+        self.inv_since = None
+        self.last_cross = 0.0
 
     def pause(self, sides, secs, why):
         until = time.time() + secs
@@ -111,6 +115,12 @@ class Orders:
                 "count": f"{SIZE:.2f}", "price": f"{price:.4f}", "time_in_force": "good_till_canceled",
                 "post_only": True, "self_trade_prevention_type": "taker_at_cross",
                 "cancel_order_on_pause": True, "exchange_index": self.xi}
+        return await self.req("POST", "/portfolio/events/orders", body)
+
+    async def ioc(self, side: str, price: float, count: int) -> dict:
+        body = {"ticker": TICKER, "client_order_id": str(uuid.uuid4()), "side": side,
+                "count": f"{count:.2f}", "price": f"{price:.4f}", "time_in_force": "immediate_or_cancel",
+                "self_trade_prevention_type": "taker_at_cross", "exchange_index": self.xi}
         return await self.req("POST", "/portfolio/events/orders", body)
 
     async def cancel(self, oid: str) -> dict:
@@ -321,10 +331,30 @@ async def main():
             ask_px = round(ya - 0.01, 2) if inside else ya
             if bid_px >= ask_px:
                 bid_px, ask_px = yb, ya
-            if st.pos < MAX_INV and (opening_ok or st.pos < 0) and now >= st.paused_until["bid"]:
+            # inventory age
+            if abs(st.pos) < 1e-9:
+                st.inv_since = None
+            elif st.inv_since is None:
+                st.inv_since = now
+            # opening quotes respect pauses; the quote that REDUCES inventory always stays up
+            if st.pos < 0 or (st.pos < MAX_INV and opening_ok and now >= st.paused_until["bid"]):
                 want["bid"] = bid_px
-            if st.pos > -MAX_INV and (opening_ok or st.pos > 0) and now >= st.paused_until["ask"]:
+            if st.pos > 0 or (st.pos > -MAX_INV and opening_ok and now >= st.paused_until["ask"]):
                 want["ask"] = ask_px
+            # over the cap, or held too long: cross the spread to get out
+            over = abs(st.pos) - MAX_INV
+            aged = st.inv_since is not None and now - st.inv_since >= HOLD_MAX_S
+            if (over > 1e-9 or aged) and now - st.last_cross >= CROSS_EVERY_S and now - st.last_fill_t > 1:
+                n = int(round(over)) if over > 1e-9 else 1
+                s_, px = ("ask", yb) if st.pos > 0 else ("bid", ya)
+                o = st.orders[s_]
+                if o:
+                    await od.cancel(o["id"])
+                    st.orders[s_] = None
+                r = await od.ioc(s_, px, n)
+                st.last_cross = now
+                log(f"EXIT-CROSS {'sell' if st.pos > 0 else 'buy back'} {n} Miami YES @ {100*px:.0f}c "
+                    f"({'over cap' if over > 1e-9 else f'held {now - st.inv_since:.0f}s'}) | http {r.get('_http_status')}")
             for s in ("bid", "ask"):
                 o = st.orders[s]
                 if o and (want[s] is None or abs(o["price"] - want[s]) > 1e-9):
