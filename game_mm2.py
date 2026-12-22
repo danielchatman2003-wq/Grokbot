@@ -71,6 +71,7 @@ class State:
         self.cash_c = 0.0
         self.fees_c = 0.0
         self.fills = 0
+        self.last_fill_t = 0.0
 
     def pause(self, sides, secs, why):
         until = time.time() + secs
@@ -162,6 +163,7 @@ async def run_ws(rest: KalshiREST, st: State):
                         st.cash_c += (-1 if buy_yes else 1) * 100 * yp * n
                         st.fees_c += fee
                         st.fills += 1
+                        st.last_fill_t = now
                         s = "bid" if buy_yes else "ask"
                         o = st.orders.get(s)
                         if o and m.get("order_id") in (None, o["id"]):
@@ -192,7 +194,12 @@ async def run_espn(st: State):
     """Free ESPN play-by-play (if the network allows it): pull quotes on every new play."""
     base = "https://site.api.espn.com/apis/site/v2/sports/football/college-football"
     last_key = None
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as s:
+    import os, ssl
+    ctx = ssl.create_default_context(cafile=os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
+                                     or ("/root/.ccr/ca-bundle.crt" if os.path.exists("/root/.ccr/ca-bundle.crt") else None))
+    errs = 0
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4), trust_env=True,
+                                     connector=aiohttp.TCPConnector(ssl=ctx)) as s:
         ev = ESPN_EVENT
         while ev is None:
             try:
@@ -233,7 +240,9 @@ async def run_espn(st: State):
                     log(f"ESPN live: {scores} Q{st.game['period']} {st.game['clock']} | last play: {st.game['text']}")
                 last_key = key
             except Exception as e:
-                log(f"ESPN read error {str(e)[:80]}")
+                errs += 1
+                if errs in (1, 10) or errs % 60 == 0:
+                    log(f"ESPN read error #{errs}: {str(e)[:80]}")
             await asyncio.sleep(2)
 
 
@@ -276,7 +285,8 @@ async def main():
                 try:
                     pr = await od.get("/portfolio/positions", {"ticker": TICKER})
                     for p in pr.get("market_positions", []):
-                        if p.get("ticker") == TICKER:
+                        # Kalshi's position lags fills by ~1 s: only trust it when no fill came in lately
+                        if p.get("ticker") == TICKER and now - st.last_fill_t > 4:
                             st.pos = float(p.get("position_fp") or 0)
                     rr = await od.get("/portfolio/orders", {"ticker": TICKER, "status": "resting"})
                     live_ids = {o["order_id"] for o in rr.get("orders", [])}
