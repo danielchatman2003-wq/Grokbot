@@ -43,7 +43,7 @@ FAST_WINDOW = 5  # ... within this many seconds also pulls entries
 DRY = "--dry" in sys.argv   # --dry: run everything but never send an order
 COOLDOWN_S = 10  # after any fill, no NEW entry on either side for this long (fresh z check first)
 FLIP_S = 30      # a new entry on the side OPPOSITE the last entry needs 30 s AND z to have crossed zero
-ENTRY_Z = 1.0    # open a new position only when |z| >= this, and only on the side z points to
+ENTRY_Z = float(sys.argv[sys.argv.index("--entry-z") + 1]) if "--entry-z" in sys.argv else 1.0    # open a new position only when |z| >= this, and only on the side z points to
 
 
 def tick(p: float) -> float:
