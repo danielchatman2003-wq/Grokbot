@@ -212,23 +212,25 @@ async def run_espn(st: State):
                 return
         while True:
             try:
-                async with s.get(f"{base}/summary", params={"event": ev}) as r:
-                    sm = await r.json(content_type=None)
-                comp = sm.get("header", {}).get("competitions", [{}])[0]
+                async with s.get(f"{base}/scoreboard", params={"dates": "20261222", "groups": "80", "limit": "300"}) as r:
+                    sb = await r.json(content_type=None)
+                e = next(x for x in sb.get("events", []) if x["id"] == ev)
+                comp = e["competitions"][0]
                 status = comp.get("status", {})
-                sit = sm.get("situation") or {}
-                scores = tuple(c.get("score") for c in comp.get("competitors", []))
-                lp = (sit.get("lastPlay") or {})
-                key = (scores, lp.get("id"), sit.get("possession"), sit.get("down"))
-                clock = status.get("displayClock", "")
-                period = status.get("period", 0)
-                st.game = {"scores": scores, "red_zone": bool(sit.get("isRedZone")), "period": period,
-                           "clock": clock, "state": status.get("type", {}).get("state"),
-                           "text": (lp.get("text") or "")[:90]}
+                sit = comp.get("situation") or {}
+                scores = tuple((c["team"].get("abbreviation"), c.get("score")) for c in comp.get("competitors", []))
+                lp = sit.get("lastPlay") or {}
+                key = (scores, lp.get("id"), sit.get("possession"))
+                wp = (lp.get("probability") or {}).get("homeWinPercentage")
+                st.game = {"scores": scores, "red_zone": bool(sit.get("isRedZone")), "period": status.get("period", 0),
+                           "clock": status.get("displayClock", ""), "state": status.get("type", {}).get("state"),
+                           "text": (lp.get("text") or "")[:90], "espn_wp_home": wp}
                 if last_key is not None and key != last_key:
                     big = scores != last_key[0] or sit.get("possession") != last_key[2]
                     st.pause(["bid", "ask"], PAUSE_PLAY_S * (2 if big else 1),
-                             f"ESPN {'SCORE/TURNOVER' if big else 'new play'}: {st.game['text']}")
+                             f"ESPN {'SCORE/POSSESSION CHANGE' if big else 'new play'}: {st.game['text']}")
+                elif last_key is None:
+                    log(f"ESPN live: {scores} Q{st.game['period']} {st.game['clock']} | last play: {st.game['text']}")
                 last_key = key
             except Exception as e:
                 log(f"ESPN read error {str(e)[:80]}")
@@ -334,7 +336,7 @@ async def main():
                 log(f"STATUS mid {mid:.1f} (bid {100*yb:.0f}/ask {100*ya:.0f}, spread {spread}c) | pos {st.pos:+g} | "
                     f"quotes bid {st.orders['bid'] and round(100*st.orders['bid']['price'])} "
                     f"ask {st.orders['ask'] and round(100*st.orders['ask']['price'])} | fills {st.fills} | "
-                    f"game {g.get('scores', '-')} Q{g.get('period', '-')} {g.get('clock', '')}"
+                    f"game {g.get('scores', '-')} Q{g.get('period', '-')} {g.get('clock', '')} ESPN Miami win {g.get('espn_wp_home')}"
                     + (f" | out: {danger}" if danger else ""))
     finally:
         r1 = await od.cancel_all()
