@@ -4,6 +4,7 @@ gold (Metal.XAU/USD), EUR/USD (FX.EUR/USD) and others. Same prices Kalshi settle
 Docs: https://docs.kalshi.com/websockets/pyth-value.md  (subscribe with underlying_tickers)."""
 import asyncio
 import json
+import os
 import math
 import statistics
 import time
@@ -21,6 +22,29 @@ class PythFeed:
         self.t = None              # its source time (s)
         self.hist = deque()        # (t, value), last 30 min
         self.connected = False
+        self.path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data",
+                                 "pyth_" + symbol.replace("/", "_").replace(".", "_") + ".json")
+
+    def load(self) -> None:
+        """Prints saved by an earlier run (each bot run covers one window), so volatility is ready at once."""
+        try:
+            with open(self.path) as f:
+                pts = json.load(f)
+            cutoff = time.time() - 1800
+            self.hist.extend((t, v) for t, v in pts if t >= cutoff)
+            if self.hist:
+                self.t = self.hist[-1][0]
+        except Exception:
+            pass
+
+    def save(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path + ".tmp", "w") as f:
+                json.dump(list(self.hist), f)
+            os.replace(self.path + ".tmp", self.path)
+        except Exception:
+            pass
 
     def vol_per_rt_s(self, lookback_s: float = 900, step_s: float = 15):
         """Std dev of step_s-second changes over lookback_s, per sqrt(second). None until ~5 min of prints."""
@@ -63,7 +87,21 @@ class PythFeed:
         while self.hist and t - self.hist[0][0] > 1800:
             self.hist.popleft()
 
+    async def saver(self) -> None:
+        while True:
+            await asyncio.sleep(10)
+            self.save()
+
     async def run(self, rest: KalshiREST, log=print) -> None:
+        self.load()
+        saver = asyncio.create_task(self.saver())
+        try:
+            await self._run(rest, log)
+        finally:
+            saver.cancel()
+            self.save()
+
+    async def _run(self, rest: KalshiREST, log=print) -> None:
         while True:
             try:
                 async with websockets.connect(WS_URL, additional_headers=rest.ws_headers(), ping_interval=20) as ws:

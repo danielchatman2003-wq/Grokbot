@@ -271,6 +271,7 @@ async def run_gold(st: State, g: Gold, open_ts: float, rest: KalshiREST):
                         last_seed = now
                     pv = feed.vol_per_rt_s()
                     g.sig_per_rt_s = max(pv, SIG_FLOOR / math.sqrt(60)) if pv else seed
+                    g.vol_ready = pv is not None      # Coinbase seed overstates volatility: no new positions on it
                     if feed.value is not None:
                         g.mid = feed.value
                     # strike = Pyth at the window open, published by Kalshi as floor_strike
@@ -360,6 +361,7 @@ async def main():
             left = close_ts - now
             fair, gz = gold.fair_yes(left)
             danger = ("window not open / no gold reference yet" if fair is None
+                      else "Pyth volatility warming up (5 min of prints)" if not getattr(gold, "vol_ready", False)
                       else "final minute" if left < STOP_S else None)
             want = {"bid": None, "ask": None}
             opening_ok = OPEN_MIN <= mid <= OPEN_MAX and danger is None
