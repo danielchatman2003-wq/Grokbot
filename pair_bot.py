@@ -234,7 +234,7 @@ def main():
                 q_ = min(pos[t] for t in T)
                 if q_ < 1 or not all(bk[t]["yes_bid"] for t in T): return False
                 g_ = sum(bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"]) for t in T) * q_
-                return g_ >= cost + EXIT_EDGE * q_ and all((bk[t].get("yes_bid_size") or 0) >= q_ for t in T)
+                return g_ >= max(cost, q_) + EXIT_EDGE * q_ and all((bk[t].get("yes_bid_size") or 0) >= q_ for t in T)
             close_ts = min(datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp() for m in st.values())
             if not pair_done and CLOSE_GUARD_S and close_ts - now < CLOSE_GUARD_S:
                 need = [t for t in T if pos[t] < 1]
@@ -306,7 +306,7 @@ def main():
                 elif not closing and q >= 1 and all(bk[t]["yes_bid"] for t in T):
                     gross = sum(bk[t]["yes_bid"] for t in T) * q
                     fees = sum(taker_fee(bk[t]["yes_bid"]) for t in T) * q
-                    if gross - fees >= cost + EXIT_EDGE * q and all((bk[t].get("yes_bid_size") or 0) >= q for t in T):
+                    if gross - fees >= max(cost, q) + EXIT_EDGE * q and all((bk[t].get("yes_bid_size") or 0) >= q for t in T):   # a full set pays q dollars: only sell early above that
                         log(f"EARLY CLOSE: bids {100*gross:.0f}c - fees {100*fees:.1f}c vs cost {100*cost:.0f}c -> +{100*(gross-fees-cost):.1f}c")
                         closing = True
                         for t in sorted(T, key=lambda u: bk[u].get("yes_bid_size") or 0):
