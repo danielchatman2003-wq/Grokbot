@@ -160,6 +160,12 @@ def main():
             d = 1 if f["book_side"] == "bid" else -1; n = float(f["count_fp"])
             pos[t] += d * n; cost += d * n * float(f["yes_price_dollars"]) + float(f.get("fee_cost") or 0)
             seen_fills.add(f["fill_id"])
+    time.sleep(2)                     # fills can lag: trust Kalshi's positions over the fill rebuild
+    for t in T:
+        p_ = r.position(t)
+        if abs(p_ - pos[t]) > 1e-6:
+            log(f"position check: {name[t]} fills say {pos[t]:g}, Kalshi says {p_:g}: using Kalshi")
+            pos[t] = p_
     if any(pos.values()): log(f"starting positions {pos} | spent so far {100*cost:.0f}c")
     pair_done = all(pos[t] >= 1 for t in T)
     ms_ = find_milestone(EVENT)
