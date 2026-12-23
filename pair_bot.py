@@ -27,7 +27,8 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
-LEVELS, HOLD_S, MAX_ADDS, ADD_MAX_PX, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 3, 0.90, 0.50
+LEVELS, HOLD_S, MAX_ADDS, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 3, 0.50
+ADD_MAX_PX = _arg("--add-max", 0.90)
 STOP_LOSS_C, ORDER_TTL_S = 30, 60
 r = KalshiREST()
 
@@ -186,6 +187,10 @@ def main():
                         take(t, bk[t]["yes_ask"], xi, "complete pair"); first_leg_t = now + 10**9
                 else:
                     bids = {t: bk[t]["yes_bid"] for t in T}
+                    if all(bids.values()) and len(need) == 2:
+                        excess = round(sum(bids.values()) - PAIR_MAX, 4)
+                        if 0 < excess <= 0.02:          # shade the favourite's bid down to make the pair fit
+                            fav = max(T, key=lambda u: bids[u]); bids[fav] = round(bids[fav] - excess, 2)
                     if all(bids.values()) and (sum(bids[t] for t in need) + (cost if len(need) == 1 else 0)) <= PAIR_MAX:
                         for t in need:
                             o = orders.get(t)
