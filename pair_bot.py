@@ -21,7 +21,12 @@ from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
 EVENT = sys.argv[1]
 DRY = "--dry-run" in sys.argv
-PAIR_MAX, PAIR_TAKE_MAX, PAIR_TAKE_S = 1.00, 1.02, 180
+def _arg(k, d):
+    return float(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
+PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most this
+PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
+PAIR_TAKE_S = 180
+NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
 LEVELS, HOLD_S, MAX_ADDS, ADD_MAX_PX, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 3, 0.90, 0.50
 STOP_LOSS_C, ORDER_TTL_S = 30, 60
 r = KalshiREST()
@@ -173,8 +178,9 @@ def main():
                 if not need: pair_done = True; log(f"PAIR complete, spent {100*cost:.0f}c")
                 elif first_leg_t and now - first_leg_t > PAIR_TAKE_S and len(need) == 1:
                     t = need[0]; other = [u for u in T if u != t][0]
-                    paid = cost
-                    if bk[t]["yes_ask"] and paid + bk[t]["yes_ask"] <= PAIR_TAKE_MAX + 0.02:
+                    a_ = bk[t]["yes_ask"]
+                    fee_ = (int(100 * 0.07 * a_ * (1 - a_) + 0.9999) / 100) if a_ else 0
+                    if a_ and cost + a_ + fee_ <= PAIR_TAKE_MAX + 1e-9:
                         o = orders.pop(t, None)
                         if o: cancel(o[0], t, xi)
                         take(t, bk[t]["yes_ask"], xi, "complete pair"); first_leg_t = now + 10**9
@@ -188,6 +194,8 @@ def main():
                             oid = bid(t, bids[t], xi, "pair leg")
                             if oid: orders[t] = (oid, bids[t], now, "pair")
             # ---- 2. adds to the confirmed leader
+            elif NO_ADDS:
+                pass
             elif not stop and adds < MAX_ADDS and score_on and score and score["live"]:
                 s0, s1 = score["sets"]; g0, g1 = score["games"]
                 for i in (0, 1):
