@@ -250,6 +250,18 @@ def main():
                 else:
                     log("CLOSE GUARD: no fills, nothing held" if need else "CLOSE GUARD: set already complete")
                 pair_done = True
+            if not pair_done and NO_ADDS:   # all at once: if every missing leg can be bought now within TAKE_MAX, take them all
+                need = [t for t in T if pos[t] < 1]
+                asks_ = {t: bk[t]["yes_ask"] for t in need}
+                if need and all(asks_.values()):
+                    tot_ = cost + sum(a + taker_fee(a) for a in asks_.values())
+                    if tot_ <= PAIR_TAKE_MAX + 1e-9 and all((bk[t].get("no_bid_size") or 0) >= 1 for t in need):
+                        log(f"INSTANT SET: buying {[name[t] for t in need]} at the asks, set total {100*tot_:.1f}c")
+                        for t in need:
+                            o = orders.pop(t, None)
+                            if o: cancel(o[0], t, xi)
+                            take(t, asks_[t], xi, "instant set")
+                        time.sleep(1.5); continue
             if not pair_done:
                 need = [t for t in T if pos[t] < 1]
                 if len(need) < len(T) and first_leg_t is None: first_leg_t = now
