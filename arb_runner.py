@@ -71,11 +71,12 @@ def main():
         try:
             for e, p in list(procs.items()):
                 if p.poll() is not None: log(f"{e}: arb bot finished"); procs.pop(e)
-            if len(procs) < MAX_LIVE:
+            live = int(subprocess.run("pgrep -fc 'pair_bot.py .*--no-adds'", shell=True, capture_output=True, text=True).stdout.strip() or 0)
+            if live < MAX_LIVE:
                 cands = [c for c in scan(series) if c[2] not in st["done"] and c[2] not in procs]
                 bal = balances()
                 for cost, negvol, e, xi in cands:
-                    if len(procs) >= MAX_LIVE: break
+                    if live >= MAX_LIVE: break
                     need = cost + 0.10
                     if bal.get(xi, 0) < need:
                         short = need - bal.get(xi, 0)
@@ -88,7 +89,7 @@ def main():
                                                  "--take-max", "0.99", "--no-adds"], stdout=open(L, "a"), stderr=subprocess.STDOUT)
                     st["done"].append(e); json.dump(st, open(STATE, "w"))
                     log(f"START arb {e}: bids sum {int(cost*100)}c, volume {-negvol:,.0f}, exchange {xi} | log {L}")
-                    bal[xi] = bal.get(xi, 0) - cost
+                    bal[xi] = bal.get(xi, 0) - cost; live += 1
                     time.sleep(3)
         except Exception as ex:
             log(f"error {str(ex)[:150]}")

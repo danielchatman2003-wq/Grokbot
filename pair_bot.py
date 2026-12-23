@@ -18,7 +18,7 @@ Rules (the user's strategy with the fixes from the Nov 3 review):
      while its price is 50-80c. One add per team per stage; never to the trailing team.
 Run:  python3 pair_bot.py EVENT_TICKER [--dry-run]
 """
-import sys, time, uuid
+import math, sys, time, uuid
 import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
@@ -30,6 +30,8 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
+EXIT_EDGE = _arg("--exit-edge", 0.01)        # arb mode: close the whole set early once bids - taker fees >= cost + this
+MAX_CYCLES = int(_arg("--cycles", 5))        # arb mode: buy the set again after an early close, up to this many times
 LEVELS, HOLD_S, MAX_ADDS, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 3, 0.50
 ADD_MAX_PX = _arg("--add-max", 0.90)
 STOP_LOSS_C, ORDER_TTL_S = 30, 60
@@ -67,6 +69,21 @@ def take(ticker, price, xi, tag):
             "count": "1.00", "price": f"{price:.4f}", "time_in_force": "immediate_or_cancel",
             "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi})
     log(f"take 1 {ticker.split('-')[-1]} @ {100*price:.0f}c ({tag}) http {d['_http']} {str(d)[:100]}")
+
+
+def taker_fee(p):
+    return math.ceil(100 * 0.07 * p * (1 - p) - 1e-9) / 100
+
+
+def sell(ticker, price, n, xi, tag):
+    if DRY:
+        log(f"DRY sell {n:g} {ticker.split('-')[-1]} @ {100*price:.0f}c ({tag})"); return True
+    d = req("POST", "/portfolio/events/orders", {"ticker": ticker, "client_order_id": str(uuid.uuid4()), "side": "ask",
+            "count": f"{n:.2f}", "price": f"{price:.4f}", "time_in_force": "immediate_or_cancel", "reduce_only": True,
+            "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi})
+    ok = d["_http"] in (200, 201) and float(d.get("fill_count") or 0) >= n - 1e-9
+    log(f"sell {n:g} {ticker.split('-')[-1]} @ {100*price:.0f}c ({tag}) http {d['_http']} filled {d.get('fill_count')}")
+    return ok
 
 
 def cancel(oid, ticker, xi):
@@ -168,6 +185,7 @@ def main():
     orders = {}                       # ticker -> (oid, price, placed_t, tag)
     held_since, added, adds = {}, set(), 0
     first_leg_t, stop, last_status = None, False, 0
+    cycles, realized, closing = 0, 0.0, False
     while True:
         now = time.time()
         try:
@@ -237,7 +255,29 @@ def main():
                             if oid: orders[t] = (oid, bids[t], now, "pair")
             # ---- 2. adds to the confirmed leader
             elif NO_ADDS:
-                pass
+                # ---- early close: sell the whole set when the bids (after taker fees) beat what it cost
+                q = min(pos[t] for t in T)
+                if closing and all(abs(pos[t]) < 1e-9 for t in T):
+                    realized += -cost; cost = 0.0; closing = False; cycles += 1
+                    log(f"CLOSED set #{cycles}: banked {100*realized:+.1f}c so far")
+                    if cycles < MAX_CYCLES:
+                        pair_done, first_leg_t = False, None
+                        log("buying the set again")
+                    else:
+                        log("cycle limit reached: done"); break
+                elif closing:
+                    for t in T:            # a leg that did not sell: keep selling it at the bid until flat
+                        if pos[t] > 1e-9 and bk[t]["yes_bid"]:
+                            sell(t, bk[t]["yes_bid"], pos[t], xi, "finish early close")
+                elif not closing and q >= 1 and all(bk[t]["yes_bid"] for t in T):
+                    gross = sum(bk[t]["yes_bid"] for t in T) * q
+                    fees = sum(taker_fee(bk[t]["yes_bid"]) for t in T) * q
+                    if gross - fees >= cost + EXIT_EDGE * q and all((bk[t].get("yes_bid_size") or 0) >= q for t in T):
+                        log(f"EARLY CLOSE: bids {100*gross:.0f}c - fees {100*fees:.1f}c vs cost {100*cost:.0f}c -> +{100*(gross-fees-cost):.1f}c")
+                        closing = True
+                        for t in sorted(T, key=lambda u: bk[u].get("yes_bid_size") or 0):
+                            if not sell(t, bk[t]["yes_bid"], q, xi, "early close"):
+                                log(f"WARNING: {name[t]} did not fully sell: retrying at the next bid")
             elif not stop and adds < MAX_ADDS and bb_on and bb and bb[3] == "inprogress" and bb[0] is not None:
                 a_, h_, stage = bb[0], bb[1], bb[2]
                 lead_t, lead = (away_t, a_ - h_) if a_ > h_ else (home_t, h_ - a_)
@@ -294,6 +334,7 @@ def main():
                 last_status = now
                 log("STATUS " + " | ".join(f"{name[t]} {100*bk[t]['yes_bid']:.0f}/{100*bk[t]['yes_ask']:.0f} pos {pos[t]:g}" for t in T if bk[t]['yes_bid'] and bk[t]['yes_ask'])
                     + f" | spent {100*cost:.0f}c | marked P&L {pl_c:+.0f}c | adds {adds}/{MAX_ADDS}"
+                    + (f" | early closes {cycles}, banked {100*realized:+.1f}c" if NO_ADDS else "")
                     + (f" | score sets {score['sets'][0]}-{score['sets'][1]} games {score['games'][0]}-{score['games'][1]} pts {score['points'][0]}-{score['points'][1]}" if score else "") + (" | STOPPED adding" if stop else ""))
         except Exception as e:
             log(f"error {str(e)[:120]}")
