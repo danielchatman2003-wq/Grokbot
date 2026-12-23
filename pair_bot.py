@@ -148,8 +148,7 @@ def main():
             if any(m["status"] not in ("active", "open") for m in st.values()):
                 log(f"market status {[m['status'] for m in st.values()]} / result {[m.get('result') for m in st.values()]}: stopping"); break
             bk = {t: r.top_of_book(t) for t in T}
-            for f in r._get("/portfolio/fills", {"ticker": T[0], "limit": 50}).get("fills", []) + \
-                     r._get("/portfolio/fills", {"ticker": T[1], "limit": 50}).get("fills", []):
+            for f in [f for t in T for f in r._get("/portfolio/fills", {"ticker": t, "limit": 50}).get("fills", [])]:
                 if f["fill_id"] in seen_fills: continue
                 seen_fills.add(f["fill_id"])
                 d = 1 if f["book_side"] == "bid" else -1; n = float(f["count_fp"]); px = float(f["yes_price_dollars"])
