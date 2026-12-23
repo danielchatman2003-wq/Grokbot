@@ -13,6 +13,9 @@ Rules (the user's strategy with the fixes from the Nov 3 review):
      the price hold: add 1 to a player who is up a set, or level on sets and up a break (2+ games) in the
      current set, while their price is 50-90c. One add per player per set state. No adds at deuce /
      advantage, and none to a player who is behind on the scoreboard. Falls back to rule 2 without scoring.
+  6. LIVE SCORE (basketball): add 1 to the team that leads by 15+ at any time, by 10+ in the second half
+     (3rd/4th quarter), or by 6+ in the last period (4th quarter / last 10 min of the 2nd half / overtime),
+     while its price is 50-80c. One add per team per stage; never to the trailing team.
 Run:  python3 pair_bot.py EVENT_TICKER [--dry-run]
 """
 import sys, time, uuid
@@ -108,6 +111,21 @@ def tennis_state(ld, first_id):
             "points": pts, "serving": serving, "deuce": deuce, "winner": d.get("winner"), "set_no": d.get("completed_rounds")}
 
 
+def bb_state(d, series_ticker):
+    """-> (away_pts, home_pts, stage) where stage is 'early', 'late' (2nd half) or 'final' (last period)."""
+    a, h = d.get("away_points"), d.get("home_points")
+    per, clock, ptype = int(d.get("period") or 0), d.get("period_remaining_time") or "0:00", d.get("period_type") or "quarter"
+    try:
+        mm, ss = clock.split(":"); left = int(mm) * 60 + int(float(ss))
+    except Exception:
+        left = 0
+    if ptype == "half":
+        stage = "final" if per > 2 or (per == 2 and left <= 600) else "late" if per == 2 else "early"
+    else:
+        stage = "final" if per >= 4 else "late" if per == 3 else "early"
+    return a, h, stage
+
+
 def main():
     ms = r._get(f"/events/{EVENT}", {}).get("markets", [])
     if len(ms) < 2 or (len(ms) > 2 and not NO_ADDS):
@@ -126,14 +144,23 @@ def main():
     if any(pos.values()): log(f"starting positions {pos} | spent so far {100*cost:.0f}c")
     pair_done = all(pos[t] >= 1 for t in T)
     ms_ = find_milestone(EVENT)
-    first_id, first_t, score_on = None, None, False
+    first_id, first_t, score_on, bb_on, bb = None, None, False, False, None
     if ms_:
         first_id = ms_.get("details", {}).get("first_competitor_id")
         first_name = (ms_.get("title") or "").split(" vs ")[0].strip().lower()
         first_t = next((t for t in T if first_name and first_name in (name[t] or "").lower()), T[0])
         score_on = ms_.get("type", "").startswith("tennis")
+        bb_on = ms_.get("type", "").startswith("basketball")
+        if bb_on:   # title is "AWAY at HOME"; match each half of it to a market name
+            parts = (ms_.get("title") or "").split(" at ")
+            def pick(nm):
+                nm = nm.lower().replace(".", "")
+                return max(T, key=lambda t: sum(w in (name[t] or "").lower().replace(".", "") for w in nm.split()))
+            away_t, home_t = (pick(parts[0]), pick(parts[1])) if len(parts) == 2 else (None, None)
+            if away_t == home_t: bb_on = False
+            else: log(f"basketball score adds on: away = {name[away_t]}, home = {name[home_t]}")
         log(f"live score: milestone {ms_['id'][:8]} '{ms_.get('title')}' ({ms_.get('type')}) | first player = {name[first_t]}"
-            + ("" if score_on else " | not tennis: price-hold adds only"))
+            + ("" if score_on or bb_on else " | no score rules for this sport: price-hold adds only"))
     else:
         log("no Kalshi milestone found: price-hold adds only")
     side_t = {0: first_t, 1: [t for t in T if t != first_t][0]} if first_t else {}
@@ -165,6 +192,16 @@ def main():
                         log(f"SCORE sets {ns['sets'][0]}-{ns['sets'][1]} | games {ns['games'][0]}-{ns['games'][1]} | "
                             f"serving {name[side_t[ns['serving']]] if ns['serving'] is not None else '?'}")
                     score = ns
+                except Exception as e:
+                    log(f"score error {str(e)[:80]}")
+            if bb_on and now - last_score_t >= 3:
+                last_score_t = now
+                try:
+                    d = r._get(f"/live_data/milestone/{ms_['id']}", {}).get("live_data", {}).get("details", {})
+                    nb = bb_state(d, EVENT) + (d.get("status"), d.get("period"), d.get("period_remaining_time"))
+                    if bb is None or nb[:3] != bb[:3]:
+                        log(f"SCORE {name[away_t]} {nb[0]} - {name[home_t]} {nb[1]} | period {nb[4]} {nb[5]} ({nb[2]})")
+                    bb = nb
                 except Exception as e:
                     log(f"score error {str(e)[:80]}")
             mid = {t: (bk[t]["yes_bid"] + bk[t]["yes_ask"]) / 2 if bk[t]["yes_bid"] and bk[t]["yes_ask"] else None for t in T}
@@ -201,6 +238,19 @@ def main():
             # ---- 2. adds to the confirmed leader
             elif NO_ADDS:
                 pass
+            elif not stop and adds < MAX_ADDS and bb_on and bb and bb[3] == "inprogress" and bb[0] is not None:
+                a_, h_, stage = bb[0], bb[1], bb[2]
+                lead_t, lead = (away_t, a_ - h_) if a_ > h_ else (home_t, h_ - a_)
+                need = {"early": 15, "late": 10, "final": 6}[stage]
+                o = orders.get(lead_t)
+                if o and now - o[2] > ORDER_TTL_S:
+                    cancel(o[0], lead_t, xi); orders.pop(lead_t, None); o = None
+                m_ = mid[lead_t]
+                key = (lead_t, stage if lead < 15 else "big")
+                if lead >= need and not o and key not in score_keys and m_ is not None and ADD_MIN_PX <= m_ < ADD_MAX_PX and bk[lead_t]["yes_bid"]:
+                    oid = bid(lead_t, bk[lead_t]["yes_bid"], xi, f"add: {name[lead_t]} leads by {lead} ({stage})")
+                    if oid:
+                        orders[lead_t] = (oid, bk[lead_t]["yes_bid"], now, "bb-add"); score_keys.add(key); adds += 1
             elif not stop and adds < MAX_ADDS and score_on and score and score["live"]:
                 s0, s1 = score["sets"]; g0, g1 = score["games"]
                 for i in (0, 1):
@@ -221,7 +271,7 @@ def main():
                     oid = bid(t, bk[t]["yes_bid"], xi, "add: " + why)
                     if oid:
                         orders[t] = (oid, bk[t]["yes_bid"], now, "score-add"); score_keys.add(key); adds += 1
-            elif not stop and adds < MAX_ADDS:
+            elif not stop and adds < MAX_ADDS and not bb_on:
                 for t in T:
                     m_ = mid[t]
                     if m_ is None: continue
