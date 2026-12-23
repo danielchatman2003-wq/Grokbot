@@ -9,6 +9,10 @@ Rules (the user's strategy with the fixes from the Nov 3 review):
      under 50c, never at 90c or above, at most MAX_ADDS adds.
   3. STOP adding once the event is down STOP_LOSS_C (marked at the bids).
   4. Never sells (so it can never go short by mistake); everything is held to settlement.
+  5. LIVE SCORE (Kalshi live_data, tennis): when the match has live scoring, adds follow the SCORE instead of
+     the price hold: add 1 to a player who is up a set, or level on sets and up a break (2+ games) in the
+     current set, while their price is 50-90c. One add per player per set state. No adds at deuce /
+     advantage, and none to a player who is behind on the scoreboard. Falls back to rule 2 without scoring.
 Run:  python3 pair_bot.py EVENT_TICKER [--dry-run]
 """
 import sys, time, uuid
@@ -61,6 +65,43 @@ def cancel(oid, ticker, xi):
         req("DELETE", f"/portfolio/events/orders/{oid}", params={"market_ticker": ticker, "exchange_index": xi})
 
 
+def find_milestone(event):
+    """Kalshi milestone (game record) for this event, for its live score."""
+    from datetime import datetime, timedelta, timezone
+    day = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%dT00:00:00Z")
+    cur = None
+    for _ in range(20):
+        p = {"minimum_start_date": day, "limit": 500, "category": "Sports"}
+        if cur: p["cursor"] = cur
+        d = r._get("/milestones", p)
+        for m in d.get("milestones", []):
+            if event in (m.get("related_event_tickers") or []):
+                return m
+        cur = d.get("cursor"); time.sleep(0.2)
+        if not cur: break
+    return None
+
+
+def tennis_state(ld, first_id):
+    """-> dict with sets/games per side (index 0 = first competitor), serving side, deuce flag, winner."""
+    d = ld.get("details", {})
+    c1_first = d.get("competitor1_id") == first_id
+    def side(k1, k2):
+        a, b = d.get(k1), d.get(k2)
+        return (a, b) if c1_first else (b, a)
+    sets = side("competitor1_overall_score", "competitor2_overall_score")
+    r1 = [x for x in d.get("competitor1_round_scores", []) if x.get("outcome") == "ongoing"]
+    r2 = [x for x in d.get("competitor2_round_scores", []) if x.get("outcome") == "ongoing"]
+    g = (r1[0]["score"] if r1 else 0, r2[0]["score"] if r2 else 0)
+    games = g if c1_first else (g[1], g[0])
+    pts = side("competitor1_current_round_score", "competitor2_current_round_score")
+    srv = d.get("server")
+    serving = (0 if srv == first_id else 1) if srv else None
+    deuce = bool(d.get("advantage")) or all(str(x) in ("40", "A", "AD") for x in pts)
+    return {"live": d.get("has_live_scoring") and d.get("status") == "started", "sets": sets, "games": games,
+            "points": pts, "serving": serving, "deuce": deuce, "winner": d.get("winner"), "set_no": d.get("completed_rounds")}
+
+
 def main():
     ms = r._get(f"/events/{EVENT}", {}).get("markets", [])
     if len(ms) != 2: sys.exit(f"need exactly 2 markets, got {len(ms)}")
@@ -68,13 +109,31 @@ def main():
     xi = int(ms[0].get("exchange_index") or 0)
     bal = {y["exchange_index"]: y["balance"] for y in r._get("/portfolio/balance", {}).get("balance_breakdown", [])}
     log(("DRY RUN " if DRY else "LIVE ") + f"{EVENT}: {name[T[0]]} vs {name[T[1]]} | exchange {xi} | balance ${bal.get(xi)}")
-    pos = {t: float(r.position(t)) for t in T}
-    if any(pos.values()): log(f"starting positions {pos}")
+    # rebuild position and cost from every fill on these markets (so a restart keeps the true cost)
+    pos, cost, seen_fills = {t: 0.0 for t in T}, 0.0, set()
+    for t in T:
+        for f in r._get("/portfolio/fills", {"ticker": t, "limit": 200}).get("fills", []):
+            d = 1 if f["book_side"] == "bid" else -1; n = float(f["count_fp"])
+            pos[t] += d * n; cost += d * n * float(f["yes_price_dollars"]) + float(f.get("fee_cost") or 0)
+            seen_fills.add(f["fill_id"])
+    if any(pos.values()): log(f"starting positions {pos} | spent so far {100*cost:.0f}c")
     pair_done = all(pos[t] >= 1 for t in T)
+    ms_ = find_milestone(EVENT)
+    first_id, first_t, score_on = None, None, False
+    if ms_:
+        first_id = ms_.get("details", {}).get("first_competitor_id")
+        first_name = (ms_.get("title") or "").split(" vs ")[0].strip().lower()
+        first_t = next((t for t in T if first_name and first_name in (name[t] or "").lower()), T[0])
+        score_on = ms_.get("type", "").startswith("tennis")
+        log(f"live score: milestone {ms_['id'][:8]} '{ms_.get('title')}' ({ms_.get('type')}) | first player = {name[first_t]}"
+            + ("" if score_on else " | not tennis: price-hold adds only"))
+    else:
+        log("no Kalshi milestone found: price-hold adds only")
+    side_t = {0: first_t, 1: [t for t in T if t != first_t][0]} if first_t else {}
+    score, last_score_t, score_keys = None, 0, set()
     orders = {}                       # ticker -> (oid, price, placed_t, tag)
     held_since, added, adds = {}, set(), 0
-    first_leg_t, stop, last_status, cost = None, False, 0, 0.0
-    seen_fills = set()
+    first_leg_t, stop, last_status = None, False, 0
     while True:
         now = time.time()
         try:
@@ -86,12 +145,22 @@ def main():
                      r._get("/portfolio/fills", {"ticker": T[1], "limit": 50}).get("fills", []):
                 if f["fill_id"] in seen_fills: continue
                 seen_fills.add(f["fill_id"])
-                if f["created_time"] < START_ISO: continue
                 d = 1 if f["book_side"] == "bid" else -1; n = float(f["count_fp"]); px = float(f["yes_price_dollars"])
                 pos[f["ticker"]] += d * n; cost += d * n * px + float(f.get("fee_cost") or 0)
                 log(f"FILL {'BOUGHT' if d > 0 else 'SOLD'} {n:g} {name[f['ticker']]} @ {100*px:.0f}c | pos {pos} | spent {100*cost:.0f}c")
                 o = orders.get(f["ticker"])
                 if o and d > 0: orders.pop(f["ticker"], None)
+            if score_on and now - last_score_t >= 3:
+                last_score_t = now
+                try:
+                    ld = r._get(f"/live_data/milestone/{ms_['id']}", {}).get("live_data", {})
+                    ns = tennis_state(ld, first_id)
+                    if score is None or (ns["sets"], ns["games"]) != (score["sets"], score["games"]):
+                        log(f"SCORE sets {ns['sets'][0]}-{ns['sets'][1]} | games {ns['games'][0]}-{ns['games'][1]} | "
+                            f"serving {name[side_t[ns['serving']]] if ns['serving'] is not None else '?'}")
+                    score = ns
+                except Exception as e:
+                    log(f"score error {str(e)[:80]}")
             mid = {t: (bk[t]["yes_bid"] + bk[t]["yes_ask"]) / 2 if bk[t]["yes_bid"] and bk[t]["yes_ask"] else None for t in T}
             value = sum(pos[t] * (bk[t]["yes_bid"] or 0) for t in T)
             pl_c = 100 * (value - cost)
@@ -119,6 +188,26 @@ def main():
                             oid = bid(t, bids[t], xi, "pair leg")
                             if oid: orders[t] = (oid, bids[t], now, "pair")
             # ---- 2. adds to the confirmed leader
+            elif not stop and adds < MAX_ADDS and score_on and score and score["live"]:
+                s0, s1 = score["sets"]; g0, g1 = score["games"]
+                for i in (0, 1):
+                    t = side_t[i]; o = orders.get(t)
+                    if o and now - o[2] > ORDER_TTL_S:
+                        cancel(o[0], t, xi); orders.pop(t, None); o = None
+                    my_s, op_s = (s0, s1) if i == 0 else (s1, s0)
+                    my_g, op_g = (g0, g1) if i == 0 else (g1, g0)
+                    up_set = my_s > op_s and my_g >= op_g
+                    up_break = my_s == op_s and my_g - op_g >= 2
+                    if not (up_set or up_break) or score["deuce"] or o or score.get("winner"):
+                        continue
+                    key = (i, score["set_no"], "set" if up_set else "break")
+                    m_ = mid[t]
+                    if key in score_keys or m_ is None or not (ADD_MIN_PX <= m_ < ADD_MAX_PX) or not bk[t]["yes_bid"]:
+                        continue
+                    why = f"{name[t]} up a set ({my_s}-{op_s})" if up_set else f"{name[t]} up a break ({my_g}-{op_g}) in set {score['set_no']+1}"
+                    oid = bid(t, bk[t]["yes_bid"], xi, "add: " + why)
+                    if oid:
+                        orders[t] = (oid, bk[t]["yes_bid"], now, "score-add"); score_keys.add(key); adds += 1
             elif not stop and adds < MAX_ADDS:
                 for t in T:
                     m_ = mid[t]
@@ -141,7 +230,8 @@ def main():
             if now - last_status >= 60:
                 last_status = now
                 log("STATUS " + " | ".join(f"{name[t]} {100*bk[t]['yes_bid']:.0f}/{100*bk[t]['yes_ask']:.0f} pos {pos[t]:g}" for t in T if bk[t]['yes_bid'] and bk[t]['yes_ask'])
-                    + f" | spent {100*cost:.0f}c | marked P&L {pl_c:+.0f}c | adds {adds}/{MAX_ADDS}" + (" | STOPPED adding" if stop else ""))
+                    + f" | spent {100*cost:.0f}c | marked P&L {pl_c:+.0f}c | adds {adds}/{MAX_ADDS}"
+                    + (f" | score sets {score['sets'][0]}-{score['sets'][1]} games {score['games'][0]}-{score['games'][1]} pts {score['points'][0]}-{score['points'][1]}" if score else "") + (" | STOPPED adding" if stop else ""))
         except Exception as e:
             log(f"error {str(e)[:120]}")
         time.sleep(2)
@@ -149,7 +239,6 @@ def main():
     log(f"done | positions {pos} | spent {100*cost:.0f}c")
 
 
-START_ISO = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
 if __name__ == "__main__":
     try:
         main()
