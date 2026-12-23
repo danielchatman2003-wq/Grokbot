@@ -256,4 +256,10 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        log("stopped by user (resting orders are cancelled on the next start; positions are held to settlement)")
+        try:
+            for o in r._get("/portfolio/orders", {"status": "resting"}).get("orders", []):
+                if o["ticker"].startswith(EVENT):
+                    req("DELETE", f"/portfolio/events/orders/{o['order_id']}", params={"market_ticker": o["ticker"], "exchange_index": o.get("exchange_index", 0)})
+        except Exception:
+            pass
+        log("stopped by user: resting orders cancelled; positions are held to settlement")

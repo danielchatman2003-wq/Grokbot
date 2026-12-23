@@ -46,8 +46,12 @@ class KalshiREST:
 
     def _get(self, path: str, params: dict | None = None) -> dict:
         full = API_PREFIX + path
-        r = self.s.get(REST_BASE + full, params=params,
-                       headers=signed_headers(self.key_id, self.key, "GET", full), timeout=10)
+        for attempt in range(5):           # back off on rate limits (429) instead of crashing
+            r = self.s.get(REST_BASE + full, params=params,
+                           headers=signed_headers(self.key_id, self.key, "GET", full), timeout=10)
+            if r.status_code != 429:
+                break
+            time.sleep(0.5 * 2 ** attempt)
         r.raise_for_status()
         return r.json()
 

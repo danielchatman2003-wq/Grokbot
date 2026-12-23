@@ -55,6 +55,7 @@ def scan(series):
             vol = sum(float(m.get("volume_fp") or 0) for m in v)
             if not all(b) or not all(a) or vol < MIN_VOL: continue
             if max(x - y for x, y in zip(a, b)) > MAX_SPREAD + 1e-9: continue
+            if max(b) > 0.90 or min(b) < 0.05: continue      # nearly decided: one leg can fill without the other
             if sum(b) <= MAX_SET + 1e-9:
                 out.append((round(sum(b), 2), -vol, e, int(v[0].get("exchange_index") or 0)))
         time.sleep(0.2)
