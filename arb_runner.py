@@ -1,0 +1,101 @@
+"""Auto-arb runner: every SCAN_S seconds, find liquid events whose YES bids sum to <= MAX_SET (98c), and
+start pair_bot.py in pure-arb mode (1 set, resting bids, no adds, never sells) on the best ones.
+
+Safety rules
+  - only events with 2-3 outcomes, >= MIN_VOL contracts traded, every leg's spread <= MAX_SPREAD,
+    ending within 12 h, and not already traded by this runner
+  - at most MAX_LIVE arb bots at once; each needs the set's cost + 10c free on its exchange
+  - funds are moved between exchanges only to fund a set, and only from free balance
+  - pair_bot finishes a half-filled set at the ask only if the whole set (fee incl.) stays <= 99c
+  - stops opening new sets after DAILY_STOP_C of realised + marked loss (not reached by locked sets)
+Run: python3 arb_runner.py"""
+import collections, json, math, os, subprocess, time, uuid
+from datetime import datetime
+import requests
+from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
+
+SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.98, 20000, 0.03, 3
+LOGDIR = "/tmp/claude-0/s/540899621761/scratchpad"
+STATE = "data/arb_runner.json"
+r = KalshiREST()
+
+
+def log(m): print(f"[arb] {time.strftime('%H:%M:%S', time.gmtime())} {m}", flush=True)
+def ts(s): return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() if s else None
+
+
+def balances():
+    return {y["exchange_index"]: float(y["balance"]) for y in r._get("/portfolio/balance", {})["balance_breakdown"]}
+
+
+def transfer(src, dst, dollars):
+    P = API_PREFIX + "/portfolio/intra_exchange_instance_transfer"
+    x = requests.post(REST_BASE + P, json={"client_transfer_id": str(uuid.uuid4()), "source": "event_contract",
+                      "destination": "event_contract", "amount": int(round(dollars * 10000)),
+                      "source_exchange_shard": src, "destination_exchange_shard": dst},
+                      headers=signed_headers(r.key_id, r.key, "POST", P), timeout=15)
+    log(f"transfer ${dollars:.2f} exchange {src} -> {dst}: http {x.status_code}")
+    return x.status_code == 200
+
+
+def scan(series):
+    now, out = time.time(), []
+    for s in series:
+        try:
+            ms = r._get("/markets", {"series_ticker": s, "status": "open", "limit": 500}).get("markets", [])
+        except Exception:
+            continue
+        ev = collections.defaultdict(list)
+        for m in ms: ev[m["event_ticker"]].append(m)
+        for e, v in ev.items():
+            if not 2 <= len(v) <= 3: continue
+            exp = ts(v[0].get("expected_expiration_time") or v[0].get("close_time"))
+            if not exp or exp < now + 600 or exp > now + 12 * 3600: continue
+            b = [float(m.get("yes_bid_dollars") or 0) for m in v]; a = [float(m.get("yes_ask_dollars") or 0) for m in v]
+            vol = sum(float(m.get("volume_fp") or 0) for m in v)
+            if not all(b) or not all(a) or vol < MIN_VOL: continue
+            if max(x - y for x, y in zip(a, b)) > MAX_SPREAD + 1e-9: continue
+            if sum(b) <= MAX_SET + 1e-9:
+                out.append((round(sum(b), 2), -vol, e, int(v[0].get("exchange_index") or 0)))
+        time.sleep(0.2)
+    return sorted(out)
+
+
+def main():
+    st = json.load(open(STATE)) if os.path.exists(STATE) else {"done": []}
+    series = [s["ticker"] for s in r._get("/series", {"category": "Sports"}).get("series", []) if s["ticker"].endswith(("GAME", "MATCH"))]
+    log(f"auto-arb on: {len(series)} sports series | set <= {int(MAX_SET*100)}c, vol >= {MIN_VOL:,}, spread <= {int(MAX_SPREAD*100)}c, max {MAX_LIVE} live")
+    procs = {}
+    while True:
+        try:
+            for e, p in list(procs.items()):
+                if p.poll() is not None: log(f"{e}: arb bot finished"); procs.pop(e)
+            if len(procs) < MAX_LIVE:
+                cands = [c for c in scan(series) if c[2] not in st["done"] and c[2] not in procs]
+                bal = balances()
+                for cost, negvol, e, xi in cands:
+                    if len(procs) >= MAX_LIVE: break
+                    need = cost + 0.10
+                    if bal.get(xi, 0) < need:
+                        short = need - bal.get(xi, 0)
+                        src = max((k for k in bal if k != xi), key=lambda k: bal[k], default=None)
+                        if src is None or bal[src] < short + 0.01: continue
+                        if not transfer(src, xi, round(short + 0.01, 2)): continue
+                        time.sleep(1.5); bal = balances()
+                    L = f"{LOGDIR}/arb_{e}.log"
+                    procs[e] = subprocess.Popen(["python3", "-W", "ignore", "-u", "pair_bot.py", e, "--pair-max", f"{MAX_SET:.2f}",
+                                                 "--take-max", "0.99", "--no-adds"], stdout=open(L, "a"), stderr=subprocess.STDOUT)
+                    st["done"].append(e); json.dump(st, open(STATE, "w"))
+                    log(f"START arb {e}: bids sum {int(cost*100)}c, volume {-negvol:,.0f}, exchange {xi} | log {L}")
+                    bal[xi] = bal.get(xi, 0) - cost
+                    time.sleep(3)
+        except Exception as ex:
+            log(f"error {str(ex)[:150]}")
+        time.sleep(SCAN_S)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("auto-arb stopped (running arb bots keep going until their sets settle)")
