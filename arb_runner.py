@@ -38,6 +38,29 @@ def transfer(src, dst, dollars):
     return x.status_code == 200
 
 
+RACE = "KXCRYPTOLEAD15M"            # 15-min coin race: 5 coins, one always wins (ties split the $1 across the tied coins)
+
+
+def scan_race():
+    """Open coin race windows with >= 9 min left whose 5 YES bids sum to <= MAX_SET."""
+    now, out = time.time(), []
+    try:
+        ms = r._get("/markets", {"series_ticker": RACE, "status": "open", "limit": 100}).get("markets", [])
+    except Exception:
+        return out
+    ev = collections.defaultdict(list)
+    for m in ms: ev[m["event_ticker"]].append(m)
+    for e, v in ev.items():
+        if len(v) != 5: continue
+        cl = ts(v[0].get("close_time"))
+        if not cl or not now + 540 < cl < now + 900: continue
+        b = [float(m.get("yes_bid_dollars") or 0) for m in v]
+        vol = sum(float(m.get("volume_fp") or 0) for m in v)
+        if all(b) and min(b) >= 0.02 and sum(b) <= MAX_SET + 1e-9:
+            out.append((round(sum(b), 2), -vol, e, int(v[0].get("exchange_index") or 2)))
+    return out
+
+
 def scan(series):
     now, out = time.time(), []
     for s in series:
@@ -59,7 +82,7 @@ def scan(series):
             if sum(b) <= MAX_SET + 1e-9:
                 out.append((round(sum(b), 2), -vol, e, int(v[0].get("exchange_index") or 0)))
         time.sleep(0.2)
-    return sorted(out)
+    return sorted(out + scan_race())
 
 
 def main():
@@ -86,7 +109,7 @@ def main():
                         time.sleep(1.5); bal = balances()
                     L = f"{LOGDIR}/arb_{e}.log"
                     procs[e] = subprocess.Popen(["python3", "-W", "ignore", "-u", "pair_bot.py", e, "--pair-max", f"{MAX_SET:.2f}",
-                                                 "--take-max", "0.99", "--no-adds"], stdout=open(L, "a"), stderr=subprocess.STDOUT)
+                                                 "--take-max", "0.99", "--no-adds"] + (["--close-guard", "240", "--cycles", "1"] if e.startswith(RACE) else []), stdout=open(L, "a"), stderr=subprocess.STDOUT)
                     st["done"].append(e); json.dump(st, open(STATE, "w"))
                     log(f"START arb {e}: bids sum {int(cost*100)}c, volume {-negvol:,.0f}, exchange {xi} | log {L}")
                     bal[xi] = bal.get(xi, 0) - cost; live += 1

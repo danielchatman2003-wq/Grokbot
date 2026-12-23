@@ -18,6 +18,7 @@ Rules (the user's strategy with the fixes from the Nov 3 review):
      while its price is 50-80c. One add per team per stage; never to the trailing team.
 Run:  python3 pair_bot.py EVENT_TICKER [--dry-run]
 """
+from datetime import datetime
 import math, sys, time, uuid
 import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
@@ -30,6 +31,7 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
+CLOSE_GUARD_S = _arg("--close-guard", 0)    # stop bidding this many seconds before close; finish the set at the asks if it still fits
 EXIT_EDGE = _arg("--exit-edge", 0.01)        # close the whole set early once bids - taker fees >= cost + this
 MAX_CYCLES = int(_arg("--cycles", 5))        # arb mode: buy the set again after an early close, up to this many times
 LEVELS, HOLD_S, MAX_ADDS, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 3, 0.50
@@ -233,6 +235,21 @@ def main():
                 if q_ < 1 or not all(bk[t]["yes_bid"] for t in T): return False
                 g_ = sum(bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"]) for t in T) * q_
                 return g_ >= cost + EXIT_EDGE * q_ and all((bk[t].get("yes_bid_size") or 0) >= q_ for t in T)
+            close_ts = min(datetime.fromisoformat(m["close_time"].replace("Z", "+00:00")).timestamp() for m in st.values())
+            if not pair_done and CLOSE_GUARD_S and close_ts - now < CLOSE_GUARD_S:
+                need = [t for t in T if pos[t] < 1]
+                for t, o in list(orders.items()): cancel(o[0], t, xi); orders.pop(t, None)
+                if need and len(need) < len(T):
+                    asks = {t: bk[t]["yes_ask"] for t in need}
+                    tot = cost + sum(a + taker_fee(a) for a in asks.values() if a)
+                    if all(asks.values()) and tot <= PAIR_TAKE_MAX + 1e-9:
+                        log(f"CLOSE GUARD: finishing the set at the asks, total {100*tot:.1f}c")
+                        for t in need: take(t, asks[t], xi, "complete set before close")
+                    else:
+                        log(f"CLOSE GUARD: set would cost {100*tot:.1f}c > {100*PAIR_TAKE_MAX:.0f}c: holding the partial set {pos}")
+                else:
+                    log("CLOSE GUARD: no fills, nothing held" if need else "CLOSE GUARD: set already complete")
+                pair_done = True
             if not pair_done:
                 need = [t for t in T if pos[t] < 1]
                 if len(need) < len(T) and first_leg_t is None: first_leg_t = now
