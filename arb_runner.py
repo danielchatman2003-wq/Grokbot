@@ -42,9 +42,13 @@ def transfer(src, dst, dollars):
 RACE = "KXCRYPTOLEAD15M"            # 15-min coin race: 5 coins, one always wins (ties split the $1 across the tied coins)
 
 
+RACE_ON = False                      # paused 2026-12-23: a 4/5 partial set was left holding the losing coins
+
+
 def scan_race():
     """Open coin race windows with >= 9 min left whose 5 YES bids sum to <= MAX_SET."""
     now, out = time.time(), []
+    if not RACE_ON: return out
     try:
         ms = r._get("/markets", {"series_ticker": RACE, "status": "open", "limit": 100}).get("markets", [])
     except Exception:
