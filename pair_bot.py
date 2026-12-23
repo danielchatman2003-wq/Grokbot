@@ -30,7 +30,7 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
-EXIT_EDGE = _arg("--exit-edge", 0.01)        # arb mode: close the whole set early once bids - taker fees >= cost + this
+EXIT_EDGE = _arg("--exit-edge", 0.01)        # close the whole set early once bids - taker fees >= cost + this
 MAX_CYCLES = int(_arg("--cycles", 5))        # arb mode: buy the set again after an early close, up to this many times
 LEVELS, HOLD_S, MAX_ADDS, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 3, 0.50
 ADD_MAX_PX = _arg("--add-max", 0.90)
@@ -228,6 +228,11 @@ def main():
             if pl_c <= -STOP_LOSS_C and not stop:
                 stop = True; log(f"STOP: down {pl_c:.0f}c marked at the bids: no more adds")
             # ---- 1. pair
+            def set_exit_ok():   # loading mode, before any add: is selling the whole set now worth cost + EXIT_EDGE?
+                q_ = min(pos[t] for t in T)
+                if q_ < 1 or not all(bk[t]["yes_bid"] for t in T): return False
+                g_ = sum(bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"]) for t in T) * q_
+                return g_ >= cost + EXIT_EDGE * q_ and all((bk[t].get("yes_bid_size") or 0) >= q_ for t in T)
             if not pair_done:
                 need = [t for t in T if pos[t] < 1]
                 if len(need) < len(T) and first_leg_t is None: first_leg_t = now
@@ -254,7 +259,7 @@ def main():
                             oid = bid(t, bids[t], xi, "pair leg")
                             if oid: orders[t] = (oid, bids[t], now, "pair")
             # ---- 2. adds to the confirmed leader
-            elif NO_ADDS:
+            elif NO_ADDS or closing or (adds == 0 and set_exit_ok()):
                 # ---- early close: sell the whole set when the bids (after taker fees) beat what it cost
                 q = min(pos[t] for t in T)
                 if closing and all(abs(pos[t]) < 1e-9 for t in T):
