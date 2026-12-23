@@ -15,6 +15,7 @@ import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
 SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.98, 20000, 0.03, 3
+SCAN_MAX = 0.99          # start on sets whose bids sum <= 99c; the bot still bids them at <= MAX_SET (98c) by shading the favourite
 LOGDIR = "/tmp/claude-0/s/540899621761/scratchpad"
 STATE = "data/arb_runner.json"
 r = KalshiREST()
@@ -56,7 +57,7 @@ def scan_race():
         if not cl or not now + 540 < cl < now + 900: continue
         b = [float(m.get("yes_bid_dollars") or 0) for m in v]
         vol = sum(float(m.get("volume_fp") or 0) for m in v)
-        if all(b) and min(b) >= 0.02 and sum(b) <= MAX_SET + 1e-9:
+        if all(b) and min(b) >= 0.02 and sum(b) <= SCAN_MAX + 1e-9:
             out.append((round(sum(b), 2), -vol, e, int(v[0].get("exchange_index") or 2)))
     return out
 
@@ -79,7 +80,7 @@ def scan(series):
             if not all(b) or not all(a) or vol < MIN_VOL: continue
             if max(x - y for x, y in zip(a, b)) > MAX_SPREAD + 1e-9: continue
             if max(b) > 0.90 or min(b) < 0.05: continue      # nearly decided: one leg can fill without the other
-            if sum(b) <= MAX_SET + 1e-9:
+            if sum(b) <= SCAN_MAX + 1e-9:
                 out.append((round(sum(b), 2), -vol, e, int(v[0].get("exchange_index") or 0)))
         time.sleep(0.2)
     return sorted(out + scan_race())
