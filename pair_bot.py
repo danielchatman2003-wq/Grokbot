@@ -33,7 +33,7 @@ PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
 CLOSE_GUARD_S = _arg("--close-guard", 0)    # stop bidding this many seconds before close; finish the set at the asks if it still fits
 EXIT_EDGE = _arg("--exit-edge", 0.01)        # close the whole set early once bids - taker fees >= cost + this
-MAX_CYCLES = int(_arg("--cycles", 5))        # arb mode: buy the set again after an early close, up to this many times
+MAX_CYCLES = int(_arg("--cycles", 1))        # arb mode: buy the set again after an early close, up to this many times
 LEVELS, HOLD_S, MAX_ADDS, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 3, 0.50
 ADD_MAX_PX = _arg("--add-max", 0.90)
 STOP_LOSS_C, ORDER_TTL_S = 30, 60
