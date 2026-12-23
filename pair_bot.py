@@ -110,7 +110,8 @@ def tennis_state(ld, first_id):
 
 def main():
     ms = r._get(f"/events/{EVENT}", {}).get("markets", [])
-    if len(ms) != 2: sys.exit(f"need exactly 2 markets, got {len(ms)}")
+    if len(ms) < 2 or (len(ms) > 2 and not NO_ADDS):
+        sys.exit(f"{len(ms)} markets: 3+ outcome events need --no-adds (pure arb)")
     T = [m["ticker"] for m in ms]; name = {m["ticker"]: m.get("yes_sub_title") for m in ms}
     xi = int(ms[0].get("exchange_index") or 0)
     bal = {y["exchange_index"]: y["balance"] for y in r._get("/portfolio/balance", {}).get("balance_breakdown", [])}
@@ -175,10 +176,10 @@ def main():
             # ---- 1. pair
             if not pair_done:
                 need = [t for t in T if pos[t] < 1]
-                if len(need) < 2 and first_leg_t is None: first_leg_t = now
+                if len(need) < len(T) and first_leg_t is None: first_leg_t = now
                 if not need: pair_done = True; log(f"PAIR complete, spent {100*cost:.0f}c")
                 elif first_leg_t and now - first_leg_t > PAIR_TAKE_S and len(need) == 1:
-                    t = need[0]; other = [u for u in T if u != t][0]
+                    t = need[0]
                     a_ = bk[t]["yes_ask"]
                     fee_ = (int(100 * 0.07 * a_ * (1 - a_) + 0.9999) / 100) if a_ else 0
                     if a_ and cost + a_ + fee_ <= PAIR_TAKE_MAX + 1e-9:
@@ -187,11 +188,11 @@ def main():
                         take(t, bk[t]["yes_ask"], xi, "complete pair"); first_leg_t = now + 10**9
                 else:
                     bids = {t: bk[t]["yes_bid"] for t in T}
-                    if all(bids.values()) and len(need) == 2:
+                    if all(bids.values()) and len(need) == len(T):
                         excess = round(sum(bids.values()) - PAIR_MAX, 4)
                         if 0 < excess <= 0.02:          # shade the favourite's bid down to make the pair fit
                             fav = max(T, key=lambda u: bids[u]); bids[fav] = round(bids[fav] - excess, 2)
-                    if all(bids.values()) and (sum(bids[t] for t in need) + (cost if len(need) == 1 else 0)) <= PAIR_MAX:
+                    if all(bids.values()) and (sum(bids[t] for t in need) + (cost if len(need) < len(T) else 0)) <= PAIR_MAX:
                         for t in need:
                             o = orders.get(t)
                             if o and abs(o[1] - bids[t]) < 1e-6: continue
