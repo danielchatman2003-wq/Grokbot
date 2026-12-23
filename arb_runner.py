@@ -45,6 +45,25 @@ RACE = "KXCRYPTOLEAD15M"            # 15-min coin race: 5 coins, one always wins
 RACE_ON = False                      # paused 2026-12-23: a 4/5 partial set was left holding the losing coins
 
 
+RESERVE = 0.60   # kept free on an exchange while an arb bot there may need to re-place a bid
+
+
+def reserve(xi):
+    """RESERVE for each running arb bot on exchange xi."""
+    out = subprocess.run("pgrep -af 'pair_bot.py .*--no-adds'", shell=True, capture_output=True, text=True).stdout
+    n = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if "pair_bot.py" not in parts: continue
+        e = parts[parts.index("pair_bot.py") + 1]
+        try:
+            m = r._get("/markets", {"event_ticker": e, "limit": 1}).get("markets", [])
+            if m and int(m[0].get("exchange_index") or 0) == xi: n += 1
+        except Exception:
+            n += 1
+    return RESERVE * n
+
+
 def scan_race():
     """Open coin race windows with >= 9 min left whose 5 YES bids sum to <= MAX_SET."""
     now, out = time.time(), []
@@ -105,7 +124,7 @@ def main():
                 bal = balances()
                 for cost, negvol, e, xi in cands:
                     if live >= MAX_LIVE: break
-                    need = cost + 0.10
+                    need = cost + 0.10 + reserve(xi)
                     if bal.get(xi, 0) < need:
                         short = need - bal.get(xi, 0)
                         src = max((k for k in bal if k != xi), key=lambda k: bal[k], default=None)
