@@ -65,7 +65,9 @@ def main():
                 print(e, "few plays", len(plays)); continue
             rec = {"event": e, "home": home, "markets": {}}
             for k, m in teams.items():
-                rec["markets"][k] = {"ticker": m["ticker"], "espn": FIX.get(k, k), "result": m["result"], "trades": trades(m["ticker"])}
+                rec["markets"][k] = {"ticker": m["ticker"], "espn": FIX.get(k, k), "result": m["result"],
+                                     "trades": [{"created_time": x["created_time"], "yes_price_dollars": x["yes_price_dollars"],
+                                                 "taker_side": x["taker_side"]} for x in trades(m["ticker"])]}
             rec["plays"] = plays
             json.dump(rec, open(f, "w")); ok += 1
             print(e, "ok", len(plays), "plays", [len(x["trades"]) for x in rec["markets"].values()], "trades", flush=True)
