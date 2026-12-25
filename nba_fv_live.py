@@ -9,6 +9,10 @@
                                BUY  1 at fair - M  while holding < 1 + MAX_ADD of it
 3. Pull every quote for PULL_S after a score change, and while a mid moved JUMP+ in the last 10 s.
    One fill per side per team per COOL_S. Everything left is held to settlement.
+4. LADDER (load the winner as it gets closer to certain), 4th quarter only, once per step, 1 contract each,
+   bought at the ask (taker) up to a price cap:  <=8 min left & up 8+ (<=93c) | <=6 & up 10+ (<=95c)
+   | <=4 & up 10+ (<=96c) | <=2 & up 8+ (<=97c).  Backtest (362 games): +7.7c/game, worst game -96c.
+   Ladder contracts don't count toward MAX_ADD. Fair-value BUY adds default to 0 so cash goes to the ladder.
 Run: python3 nba_fv_live.py EVENT [--dry-run] [--m 0.12] [--max-add 2]
 """
 import collections, json, math, os, sys, time, uuid
@@ -18,7 +22,8 @@ from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 EVENT = sys.argv[1]
 DRY = "--dry-run" in sys.argv
 def _arg(k, d): return float(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
-M = _arg("--m", 0.12); W = 0.5; SIGMA = 13.0; MAX_ADD = int(_arg("--max-add", 2))
+M = _arg("--m", 0.12); W = 0.5; SIGMA = 13.0; MAX_ADD = int(_arg("--max-add", 0))
+LADDER = [(8, 8, 0.93), (6, 10, 0.95), (4, 10, 0.96), (2, 8, 0.97)]   # (max minutes left, min lead, max price)
 START_MIN = 24.0; PULL_S = 20; JUMP = 0.08; COOL_S = 10; PAIR_MAX = 1.00; PAIR_TAKE_MAX = 1.03
 STATE = f"data/nba_fv_live_{EVENT}.json"
 r = KalshiREST()
@@ -176,6 +181,24 @@ def main():
                     fee = math.ceil(100 * 0.07 * ask * (1 - ask) - 1e-9) / 100
                     if legpaid.get(have[0], 1) + ask + fee <= PAIR_TAKE_MAX:
                         place(t, "bid", ask, xi, "finish base pair at ask", ioc=True)
+            # 4. LADDER: load the leader in the 4th quarter as the win gets closer to certain
+            if a is not None and int(d.get("period") or 0) == 4:
+                done = st.setdefault("ladder_done", [])
+                for j, (TM, LD, MX) in enumerate(LADDER):
+                    lead = h - a
+                    if j in done or mleft > TM or abs(lead) < LD: continue
+                    k = home if lead > 0 else away; ask = book[k]["yes_ask"]
+                    if not ask or ask > MX: continue
+                    before = r.position(k)
+                    place(k, "bid", ask, xi, f"LADDER step {j+1}: {mleft:.1f} min left, up {abs(lead)}", ioc=True)
+                    time.sleep(1.5); after = r.position(k)
+                    if after > before or DRY:
+                        done.append(j); json.dump(st, open(STATE, "w"))
+                        st.setdefault("ladder_base", {})[k] = st.get("ladder_base", {}).get(k, 0) + 1
+                        log(f"LADDER filled step {j+1} on {k.split('-')[-1]} @ {100*ask:.0f}c | hold {after:g}")
+                    hold[k] = after; last_fill[(k, "b")] = now
+                    break
+            extra = st.get("ladder_base", {})
             # 2. FAIR-VALUE QUOTES (2nd half)
             jumped = any(abs(hist[t][-1][1] - hist[t][0][1]) >= JUMP for t in T)
             if second_half and now >= pull_until and not jumped:
@@ -183,9 +206,9 @@ def main():
                 for t in T:
                     fv = W * (fh if t == home else 1 - fh) + (1 - W) * mid[t]
                     ask = math.ceil((fv + M) * 100 - 1e-9) / 100; bid = math.floor((fv - M) * 100 + 1e-9) / 100
-                    if hold[t] >= 1 and ask <= 0.99 and now - last_fill.get((t, "s"), 0) > COOL_S:
+                    if hold[t] - extra.get(t, 0) >= 1 and ask <= 0.99 and now - last_fill.get((t, "s"), 0) > COOL_S:
                         want[(t, "ask")] = (max(ask, book[t]["yes_bid"] + 0.01), f"sell, fair {100*fv:.0f}")
-                    if hold[t] < 1 + MAX_ADD and bid >= 0.02 and now - last_fill.get((t, "b"), 0) > COOL_S:
+                    if hold[t] - extra.get(t, 0) < 1 + MAX_ADD and bid >= 0.02 and now - last_fill.get((t, "b"), 0) > COOL_S:
                         want[(t, "bid")] = (min(bid, book[t]["yes_ask"] - 0.01), f"buy, fair {100*fv:.0f}")
             # reconcile resting orders with what we want (re-price on a 2c+ change)
             for k in list(orders):
