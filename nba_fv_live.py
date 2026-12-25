@@ -52,7 +52,7 @@ def place(t, side, px, xi, tag, ioc=False):
             "time_in_force": "immediate_or_cancel" if ioc else "good_till_canceled",
             "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi}
     if not ioc: body.update(post_only=True, cancel_order_on_pause=True)
-    if side == "ask": body["reduce_only"] = True
+    if side == "ask" and ioc: body["reduce_only"] = True   # Kalshi allows reduce_only on IoC only
     d = req("POST", "/portfolio/events/orders", body)
     oid = d.get("order_id") or (d.get("order") or {}).get("order_id")
     log(f"{'BUY' if side == 'bid' else 'SELL'} 1 {t.split('-')[-1]} @ {100*px:.0f}c ({tag}) http {d['_http']}"
