@@ -24,6 +24,7 @@ DRY = "--dry-run" in sys.argv
 def _arg(k, d): return float(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
 M = _arg("--m", 0.12); W = 0.5; SIGMA = 13.0; MAX_ADD = int(_arg("--max-add", 0))
 LADDER = [(8, 8, 0.93), (6, 10, 0.95), (4, 10, 0.96), (2, 8, 0.97)]   # (max minutes left, min lead, max price)
+QUOTES = "--quotes" in sys.argv   # fair-value resting quotes are OFF by default: they go stale if the bot dies
 START_MIN = 24.0; PULL_S = 20; JUMP = 0.08; COOL_S = 10; PAIR_MAX = 1.00; PAIR_TAKE_MAX = 1.03
 STATE = f"data/nba_fv_live_{EVENT}.json"
 r = KalshiREST()
@@ -201,7 +202,7 @@ def main():
             extra = st.get("ladder_base", {})
             # 2. FAIR-VALUE QUOTES (2nd half)
             jumped = any(abs(hist[t][-1][1] - hist[t][0][1]) >= JUMP for t in T)
-            if second_half and now >= pull_until and not jumped:
+            if QUOTES and second_half and now >= pull_until and not jumped:
                 fh = model_home(h - a, mleft, st["m0"])
                 for t in T:
                     fv = W * (fh if t == home else 1 - fh) + (1 - W) * mid[t]
