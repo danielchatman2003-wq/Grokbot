@@ -12,6 +12,7 @@ OUT = "data/nba_fv"
 os.makedirs(OUT, exist_ok=True)
 ESPN = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba"
 FIX = {"GSW": "GS", "NYK": "NY", "SAS": "SA", "NOP": "NO", "UTA": "UTAH", "WAS": "WSH"}   # Kalshi -> ESPN codes
+ts = lambda s: datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 MON = {m: i for i, m in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(), 1)}
 
 
@@ -66,10 +67,10 @@ def main():
             rec = {"event": e, "home": home, "markets": {}}
             for k, m in teams.items():
                 rec["markets"][k] = {"ticker": m["ticker"], "espn": FIX.get(k, k), "result": m["result"],
-                                     "trades": [{"created_time": x["created_time"], "yes_price_dollars": x["yes_price_dollars"],
-                                                 "taker_side": x["taker_side"]} for x in trades(m["ticker"])]}
+                                     "trades": [[round(ts(x["created_time"]), 2), round(float(x["yes_price_dollars"]) * 100),
+                                                 x["taker_side"][0]] for x in trades(m["ticker"])]}   # [epoch, yes cents, y/n taker]
             rec["plays"] = plays
-            json.dump(rec, open(f, "w")); ok += 1
+            json.dump(rec, open(f, "w"), separators=(",", ":")); ok += 1
             print(e, "ok", len(plays), "plays", [len(x["trades"]) for x in rec["markets"].values()], "trades", flush=True)
         except Exception as ex:
             print(e, "error", str(ex)[:100])

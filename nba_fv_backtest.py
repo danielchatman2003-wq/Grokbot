@@ -45,7 +45,8 @@ def load(f):
     tr = []
     for k in keys:
         for x in g["markets"][k]["trades"]:
-            tr.append((ts(x["created_time"]), k, float(x["yes_price_dollars"]), x["taker_side"]))
+            if isinstance(x, list): tr.append((x[0], k, x[1] / 100, "yes" if x[2] == "y" else "no"))
+            else: tr.append((ts(x["created_time"]), k, float(x["yes_price_dollars"]), x["taker_side"]))
     tr.sort()
     pre = [p for t, k, p, s in tr if k == home_k and t < tip]
     p0 = min(max(pre[-1] if pre else 0.5, 0.03), 0.97)
