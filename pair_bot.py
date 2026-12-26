@@ -31,8 +31,10 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
-STOP_LOSS = 0.05      # arb mode, one-sided: exit when selling the filled legs would lose this much
-STOP_TIMER_S = 600    # arb mode, one-sided this long: take the cheaper exit (finish at the asks, or sell the filled legs)
+STOP_LOSS = _arg("--stop-loss", 0.10 if "--take-first" in sys.argv else 0.05)      # arb mode, one-sided: exit when selling the filled legs would lose this much
+STOP_TIMER_S = _arg("--stop-timer", 1200 if "--take-first" in sys.argv else 600)    # arb mode, one-sided this long: take the cheaper exit (finish at the asks, or sell the filled legs)
+TAKE_FIRST = "--take-first" in sys.argv     # arb: buy the favourite at the ask (taker), then rest an underdog limit order
+TAKE_FIRST_DIP = _arg("--max-dip", 0.02)   # ...only when the underdog limit needs to sit at most this far below its current bid
 BREAKS_ONLY = "--breaks-only" in sys.argv   # live arb: bid only while the game clock is stopped (timeouts, quarter breaks, halftime)
 FAV_FIRST = NO_ADDS and "--any-order" not in sys.argv   # arb mode: bid only the favourite until it fills, then the rest
                                              # (underdog legs filling first are the ones left one-sided when the favourite runs)
@@ -311,7 +313,7 @@ def main():
                 fin_loss = (cost + sum(bk[t]["yes_ask"] + taker_fee(bk[t]["yes_ask"]) for t in need) - 1.0) if one_sided else 0
                 bail_loss = (cost - sum(pos[t] * (bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"])) for t in filled)) if one_sided else 0
                 if not need: pair_done = True; log(f"PAIR complete, spent {100*cost:.0f}c")
-                elif one_sided and (bail_loss >= STOP_LOSS - 1e-9 or now - first_leg_t > STOP_TIMER_S or (BREAKS_ONLY and not paused)):
+                elif one_sided and (bail_loss >= STOP_LOSS - 1e-9 or now - first_leg_t > STOP_TIMER_S or (BREAKS_ONLY and not TAKE_FIRST and not paused)):
                     why = f"one-sided {int(now - first_leg_t)}s, bail loss {100*bail_loss:.0f}c, finish loss {100*fin_loss:.0f}c"
                     for t in list(orders):
                         o = orders.pop(t); cancel(o[0], t, xi)
@@ -344,6 +346,27 @@ def main():
                             fav = max(T, key=lambda u: bids[u]); bids[fav] = round(bids[fav] - excess, 2)
                     if BREAKS_ONLY and not paused and len(need) == len(T):
                         for t in list(orders): cancel(orders.pop(t)[0], t, xi)   # play is live: no resting bids
+                    elif TAKE_FIRST and len(need) == len(T) and NO_ADDS:
+                        fav_t = max(T, key=lambda u: bk[u]["yes_bid"] or 0); a_ = bk[fav_t]["yes_ask"]
+                        rest = [t for t in T if t != fav_t]
+                        if a_ and all(bk[t]["yes_bid"] for t in rest):
+                            room = PAIR_MAX - a_ - taker_fee(a_)            # what's left for the other side(s)
+                            dip = sum(bk[t]["yes_bid"] for t in rest) - room # how far below the bid the underdog limit sits
+                            if dip <= TAKE_FIRST_DIP + 1e-9 and a_ <= 0.85 and room >= 0.05 * len(rest):
+                                for t in list(orders): cancel(orders.pop(t)[0], t, xi)
+                                log(f"TAKE FIRST: buying {name[fav_t]} at the ask {100*a_:.0f}c (+{100*taker_fee(a_):.0f}c fee); underdog limit needs a {100*max(dip,0):.0f}c dip")
+                                take(fav_t, a_, xi, "favourite at the ask"); time.sleep(1.5); continue
+                    elif len(need) < len(T) and NO_ADDS and all(bids[t] for t in need):
+                        # favourite is in: ALWAYS rest a limit order on the rest, priced so the whole set stays <= PAIR_MAX
+                        room = PAIR_MAX - cost
+                        for t in need:
+                            px = min(bids[t], int(100 * (room / len(need)) + 1e-9) / 100)
+                            if px < 0.01: continue
+                            o = orders.get(t)
+                            if o and abs(o[1] - px) < 1e-6: continue
+                            if o: cancel(o[0], t, xi)
+                            oid = bid(t, px, xi, "underdog limit")
+                            if oid: orders[t] = (oid, px, now, "pair")
                     elif all(bids.values()) and (sum(bids[t] for t in need) + (cost if len(need) < len(T) else 0)) <= PAIR_MAX:
                         fav_t = max(T, key=lambda u: bk[u]["yes_bid"] or 0)
                         for t in need:

@@ -14,7 +14,7 @@ from datetime import datetime
 import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
-SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 10000, 0.03, 24
+SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 10000, 0.03, 3
 MAX_HOURS = 48           # sets on games ending within this many hours (money is tied up until settlement)
 TAKE_MAX = 1.00          # a half-filled set is finished at the ask while it costs <= $1.00 (break-even, never one-sided)
 SCAN_MAX = 0.99          # start on sets whose bids sum <= 99c; the bot still bids them at <= MAX_SET (98c) by shading the favourite
@@ -162,7 +162,7 @@ def main():
                         if not transfer(src, xi, round(short + 0.01, 2)): continue
                         time.sleep(1.5); bal = balances()
                     L = f"{LOGDIR}/arb_{e}.log"
-                    procs[e] = subprocess.Popen(["python3", "-W", "ignore", "-u", "pair_bot.py", e, "--breaks-only", "--pair-max", f"{MAX_SET:.2f}",
+                    procs[e] = subprocess.Popen(["python3", "-W", "ignore", "-u", "pair_bot.py", e, "--take-first", "--pair-max", f"{MAX_SET:.2f}",
                                                  "--take-max", f"{TAKE_MAX:.2f}", "--no-adds"] + (["--close-guard", "240", "--cycles", "1"] if e.startswith(RACE) else []), stdout=open(L, "a"), stderr=subprocess.STDOUT)
                     st["done"].append(e); json.dump(st, open(STATE, "w"))
                     log(f"START arb {e}: bids sum {int(cost*100)}c, volume {-negvol:,.0f}, exchange {xi} | log {L}")
