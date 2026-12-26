@@ -152,7 +152,17 @@ def bb_state(d, series_ticker):
     return a, h, stage
 
 
+def one_copy_only():
+    """Never two bots on one event: two copies means two sets of bids (the duplicate fills)."""
+    import subprocess, os
+    out = subprocess.run(["pgrep", "-f", f"pair_bot.py {EVENT} "], capture_output=True, text=True).stdout.split()
+    others = [p for p in out if int(p) != os.getpid()]
+    if others and not DRY:
+        sys.exit(f"another bot is already running on {EVENT} (pid {others}): exiting so bids aren't doubled")
+
+
 def main():
+    one_copy_only()
     ms = r._get(f"/events/{EVENT}", {}).get("markets", [])
     if len(ms) < 2 or (len(ms) > 2 and not NO_ADDS):
         sys.exit(f"{len(ms)} markets: 3+ outcome events need --no-adds (pure arb)")
