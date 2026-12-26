@@ -276,6 +276,14 @@ def main():
                             if o: cancel(o[0], t, xi)
                             take(t, asks_[t], xi, "instant set")
                         time.sleep(1.5); continue
+            if not pair_done and NO_ADDS and any(pos[t] > 1 + 1e-9 for t in T):
+                for t in T:                       # an extra contract (e.g. two copies of a bid filled) blocks the set: sell it
+                    if pos[t] > 1 + 1e-9 and bk[t]["yes_bid"]:
+                        o = orders.pop(t, None)
+                        if o: cancel(o[0], t, xi)
+                        sell(t, bk[t]["yes_bid"], round(pos[t] - 1, 2), xi, "sell extra contract")
+                time.sleep(3)                     # the fill tracker updates pos and cost from the sell's fill
+                continue
             if not pair_done:
                 need = [t for t in T if pos[t] < 1]
                 if len(need) < len(T) and first_leg_t is None: first_leg_t = now
