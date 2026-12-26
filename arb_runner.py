@@ -14,7 +14,8 @@ from datetime import datetime
 import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
-SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 20000, 0.03, 15
+SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 10000, 0.03, 40
+MAX_HOURS = 48           # sets on games ending within this many hours (money is tied up until settlement)
 TAKE_MAX = 1.00          # a half-filled set is finished at the ask while it costs <= $1.00 (break-even, never one-sided)
 SCAN_MAX = 0.99          # start on sets whose bids sum <= 99c; the bot still bids them at <= MAX_SET (98c) by shading the favourite
 LOGDIR = "/tmp/claude-0/s/540899621761/scratchpad"
@@ -125,7 +126,7 @@ def scan(series):
         for e, v in ev.items():
             if not 2 <= len(v) <= 3: continue
             exp = ts(v[0].get("expected_expiration_time") or v[0].get("close_time"))
-            if not exp or exp < now + 600 or exp > now + 12 * 3600: continue
+            if not exp or exp < now + 600 or exp > now + MAX_HOURS * 3600: continue
             b = [float(m.get("yes_bid_dollars") or 0) for m in v]; a = [float(m.get("yes_ask_dollars") or 0) for m in v]
             vol = sum(float(m.get("volume_fp") or 0) for m in v)
             if not all(b) or not all(a) or vol < MIN_VOL: continue
