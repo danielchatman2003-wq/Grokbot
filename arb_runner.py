@@ -164,7 +164,7 @@ def main():
                         if not transfer(src, xi, round(short + 0.01, 2)): continue
                         time.sleep(1.5); bal = balances()
                     L = f"{LOGDIR}/arb_{e}.log"
-                    procs[e] = subprocess.Popen(["python3", "-W", "ignore", "-u", "pair_bot.py", e, "--take-first", "--stop-timer", "60", "--pair-max", f"{MAX_SET:.2f}",
+                    procs[e] = subprocess.Popen(["python3", "-W", "ignore", "-u", "pair_bot.py", e, "--any-order", "--stop-timer", "60", "--pair-max", f"{MAX_SET:.2f}",
                                                  "--take-max", f"{TAKE_MAX:.2f}", "--no-adds"] + (["--close-guard", "240", "--cycles", "1"] if e.startswith(RACE) else []), stdout=open(L, "a"), stderr=subprocess.STDOUT)
                     last_try[e] = time.time(); st["last_try"] = last_try; json.dump(st, open(STATE, "w"))
                     log(f"START arb {e}: bids sum {int(cost*100)}c, volume {-negvol:,.0f}, exchange {xi} | log {L}")
