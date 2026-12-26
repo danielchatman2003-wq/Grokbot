@@ -14,7 +14,7 @@ from datetime import datetime
 import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
-SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 20000, 0.03, 3
+SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 20000, 0.03, 15
 TAKE_MAX = 1.00          # a half-filled set is finished at the ask while it costs <= $1.00 (break-even, never one-sided)
 SCAN_MAX = 0.99          # start on sets whose bids sum <= 99c; the bot still bids them at <= MAX_SET (98c) by shading the favourite
 LOGDIR = "/tmp/claude-0/s/540899621761/scratchpad"
@@ -47,6 +47,26 @@ RACE_ON = False                      # paused 2026-12-23: a 4/5 partial set was 
 
 
 RESERVE = 0.60   # kept free on an exchange while an arb bot there may need to re-place a bid
+
+
+def started_events():
+    """Events whose game has already started (Kalshi milestones): pre-game sets only, live prices move too fast."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc); day = (now - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00Z"); out, cur = set(), None
+    for _ in range(20):
+        p = {"minimum_start_date": day, "limit": 500, "category": "Sports"}
+        if cur: p["cursor"] = cur
+        d = r._get("/milestones", p)
+        for m in d.get("milestones", []):
+            st = m.get("start_date")
+            try:
+                if st and datetime.fromisoformat(st.replace("Z", "+00:00")) <= now + timedelta(minutes=5):
+                    out.update(m.get("related_event_tickers") or [])
+            except Exception:
+                pass
+        cur = d.get("cursor")
+        if not cur: break
+    return out
 
 
 def building():
@@ -128,7 +148,8 @@ def main():
                 if p.poll() is not None: log(f"{e}: arb bot finished"); procs.pop(e)
             live = len(building())
             if live < MAX_LIVE:
-                cands = [c for c in scan(series) if c[2] not in st["done"] and c[2] not in procs]
+                live_games = started_events()
+                cands = [c for c in scan(series) if c[2] not in st["done"] and c[2] not in procs and c[2] not in live_games]
                 bal = balances()
                 for cost, negvol, e, xi in cands:
                     if live >= MAX_LIVE: break

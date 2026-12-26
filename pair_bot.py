@@ -31,6 +31,8 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
+STOP_LOSS = 0.05      # arb mode, one-sided: exit when selling the filled legs would lose this much
+STOP_TIMER_S = 600    # arb mode, one-sided this long: take the cheaper exit (finish at the asks, or sell the filled legs)
 FAV_FIRST = NO_ADDS and "--any-order" not in sys.argv   # arb mode: bid only the favourite until it fills, then the rest
                                              # (underdog legs filling first are the ones left one-sided when the favourite runs)
 CLOSE_GUARD_S = _arg("--close-guard", 0)    # stop bidding this many seconds before close; finish the set at the asks if it still fits
@@ -273,7 +275,23 @@ def main():
             if not pair_done:
                 need = [t for t in T if pos[t] < 1]
                 if len(need) < len(T) and first_leg_t is None: first_leg_t = now
+                filled = [t for t in T if pos[t] >= 1]
+                one_sided = NO_ADDS and need and filled and first_leg_t and all(bk[t]["yes_ask"] for t in need) and all(bk[t]["yes_bid"] for t in filled)
+                fin_loss = (cost + sum(bk[t]["yes_ask"] + taker_fee(bk[t]["yes_ask"]) for t in need) - 1.0) if one_sided else 0
+                bail_loss = (cost - sum(bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"]) for t in filled)) if one_sided else 0
                 if not need: pair_done = True; log(f"PAIR complete, spent {100*cost:.0f}c")
+                elif one_sided and (bail_loss >= STOP_LOSS - 1e-9 or now - first_leg_t > STOP_TIMER_S):
+                    why = f"one-sided {int(now - first_leg_t)}s, bail loss {100*bail_loss:.0f}c, finish loss {100*fin_loss:.0f}c"
+                    for t in list(orders):
+                        o = orders.pop(t); cancel(o[0], t, xi)
+                    if fin_loss <= bail_loss:
+                        log(f"STOP ({why}): finishing the set at the asks")
+                        for t in need: take(t, bk[t]["yes_ask"], xi, "stop: finish set")
+                        first_leg_t = now + 10**9; time.sleep(1.5); continue
+                    log(f"STOP ({why}): selling the filled legs at the bids")
+                    for t in filled: sell(t, bk[t]["yes_bid"], pos[t], xi, "stop: bail")
+                    time.sleep(2)
+                    log(f"stopped out: positions now {[r.position(t) for t in T]}"); break
                 elif first_leg_t and now - first_leg_t > PAIR_TAKE_S and len(need) == 1:
                     t = need[0]
                     a_ = bk[t]["yes_ask"]
