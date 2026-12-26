@@ -33,6 +33,7 @@ PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
 STOP_LOSS = 0.05      # arb mode, one-sided: exit when selling the filled legs would lose this much
 STOP_TIMER_S = 600    # arb mode, one-sided this long: take the cheaper exit (finish at the asks, or sell the filled legs)
+BREAKS_ONLY = "--breaks-only" in sys.argv   # live arb: bid only while the game clock is stopped (timeouts, quarter breaks, halftime)
 FAV_FIRST = NO_ADDS and "--any-order" not in sys.argv   # arb mode: bid only the favourite until it fills, then the rest
                                              # (underdog legs filling first are the ones left one-sided when the favourite runs)
 CLOSE_GUARD_S = _arg("--close-guard", 0)    # stop bidding this many seconds before close; finish the set at the asks if it still fits
@@ -202,6 +203,7 @@ def main():
     held_since, added, adds = {}, set(), 0
     first_leg_t, stop, last_status = None, False, 0
     cycles, realized, closing = 0, 0.0, False
+    clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
         now = time.time()
         try:
@@ -238,6 +240,23 @@ def main():
                     bb = nb
                 except Exception as e:
                     log(f"score error {str(e)[:80]}")
+            if BREAKS_ONLY and ms_ and now - clk_t >= 3:
+                clk_t = now
+                try:
+                    d_ = r._get(f"/live_data/milestone/{ms_['id']}", {}).get("live_data", {}).get("details", {})
+                    c_ = (d_.get("period"), d_.get("period_remaining_time"))
+                    if c_[1]:
+                        clk_seen = True
+                        if c_ != clk: clk, clk_move_t = c_, now
+                    was = paused
+                    paused = clk_seen and now - clk_move_t >= 30   # Kalshi clock updates ~every 15s
+                    if paused != was: log(f"CLOCK {'STOPPED (break): bidding' if paused else 'RUNNING: no bids'} | period {c_[0]} {c_[1]}")
+                except Exception as e:
+                    log(f"clock error {str(e)[:80]}")
+            if BREAKS_ONLY and not clk_seen and now - start_t > 60 and not any(pos.values()):
+                log("no live game clock for this event: breaks-only mode can't run here, stopping")
+                for t in list(orders): cancel(orders.pop(t)[0], t, xi)
+                break
             mid = {t: (bk[t]["yes_bid"] + bk[t]["yes_ask"]) / 2 if bk[t]["yes_bid"] and bk[t]["yes_ask"] else None for t in T}
             value = sum(pos[t] * (bk[t]["yes_bid"] or 0) for t in T)
             pl_c = 100 * (value - cost)
@@ -292,7 +311,7 @@ def main():
                 fin_loss = (cost + sum(bk[t]["yes_ask"] + taker_fee(bk[t]["yes_ask"]) for t in need) - 1.0) if one_sided else 0
                 bail_loss = (cost - sum(pos[t] * (bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"])) for t in filled)) if one_sided else 0
                 if not need: pair_done = True; log(f"PAIR complete, spent {100*cost:.0f}c")
-                elif one_sided and (bail_loss >= STOP_LOSS - 1e-9 or now - first_leg_t > STOP_TIMER_S):
+                elif one_sided and (bail_loss >= STOP_LOSS - 1e-9 or now - first_leg_t > STOP_TIMER_S or (BREAKS_ONLY and not paused)):
                     why = f"one-sided {int(now - first_leg_t)}s, bail loss {100*bail_loss:.0f}c, finish loss {100*fin_loss:.0f}c"
                     for t in list(orders):
                         o = orders.pop(t); cancel(o[0], t, xi)
@@ -323,7 +342,9 @@ def main():
                         excess = round(sum(bids.values()) - PAIR_MAX, 4)
                         if 0 < excess <= 0.02:          # shade the favourite's bid down to make the pair fit
                             fav = max(T, key=lambda u: bids[u]); bids[fav] = round(bids[fav] - excess, 2)
-                    if all(bids.values()) and (sum(bids[t] for t in need) + (cost if len(need) < len(T) else 0)) <= PAIR_MAX:
+                    if BREAKS_ONLY and not paused and len(need) == len(T):
+                        for t in list(orders): cancel(orders.pop(t)[0], t, xi)   # play is live: no resting bids
+                    elif all(bids.values()) and (sum(bids[t] for t in need) + (cost if len(need) < len(T) else 0)) <= PAIR_MAX:
                         fav_t = max(T, key=lambda u: bk[u]["yes_bid"] or 0)
                         for t in need:
                             if FAV_FIRST and len(need) == len(T) and t != fav_t:

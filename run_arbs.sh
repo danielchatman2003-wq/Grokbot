@@ -14,6 +14,6 @@ for x in r._get("/portfolio/positions", {"count_filter": "position"}).get("marke
 for e in sorted(ev): print(e)
 PY
   pgrep -f "pair_bot.py $E" >/dev/null && { echo "$E bot running"; continue; }
-  setsid nohup python3 -W ignore -u pair_bot.py $E --pair-max 0.99 --take-max 1.00 --no-adds >> $D/arb_$E.log 2>&1 < /dev/null & disown
+  setsid nohup python3 -W ignore -u pair_bot.py $E --pair-max 0.99 --take-max 1.00 --no-adds --breaks-only >> $D/arb_$E.log 2>&1 < /dev/null & disown
   echo "$E bot restarted"; sleep 4   # stagger: many bots starting at once hit Kalshi rate limits
 done
