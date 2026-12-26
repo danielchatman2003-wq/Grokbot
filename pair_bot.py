@@ -164,6 +164,10 @@ def main():
             d = 1 if f["book_side"] == "bid" else -1; n = float(f["count_fp"])
             pos[t] += d * n; cost += d * n * float(f["yes_price_dollars"]) + float(f.get("fee_cost") or 0)
             seen_fills.add(f["fill_id"])
+    # a restart after a container drop: cancel orders an earlier copy of this bot left resting, or both copies' bids can fill
+    for o in r._get("/portfolio/orders", {"status": "resting"}).get("orders", []):
+        if o["ticker"] in T and not DRY:
+            cancel(o["order_id"], o["ticker"], xi); log(f"cancelled a leftover resting order on {name[o['ticker']]} @ {o.get('yes_price_dollars')}")
     time.sleep(2)                     # fills can lag: trust Kalshi's positions over the fill rebuild
     for t in T:
         p_ = r.position(t)
@@ -278,7 +282,7 @@ def main():
                 filled = [t for t in T if pos[t] >= 1]
                 one_sided = NO_ADDS and need and filled and first_leg_t and all(bk[t]["yes_ask"] for t in need) and all(bk[t]["yes_bid"] for t in filled)
                 fin_loss = (cost + sum(bk[t]["yes_ask"] + taker_fee(bk[t]["yes_ask"]) for t in need) - 1.0) if one_sided else 0
-                bail_loss = (cost - sum(bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"]) for t in filled)) if one_sided else 0
+                bail_loss = (cost - sum(pos[t] * (bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"])) for t in filled)) if one_sided else 0
                 if not need: pair_done = True; log(f"PAIR complete, spent {100*cost:.0f}c")
                 elif one_sided and (bail_loss >= STOP_LOSS - 1e-9 or now - first_leg_t > STOP_TIMER_S):
                     why = f"one-sided {int(now - first_leg_t)}s, bail loss {100*bail_loss:.0f}c, finish loss {100*fin_loss:.0f}c"
