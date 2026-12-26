@@ -301,8 +301,13 @@ def main():
                         for t in need: take(t, bk[t]["yes_ask"], xi, "stop: finish set")
                         first_leg_t = now + 10**9; time.sleep(1.5); continue
                     log(f"STOP ({why}): selling the filled legs at the bids")
-                    for t in filled: sell(t, bk[t]["yes_bid"], pos[t], xi, "stop: bail")
-                    time.sleep(2)
+                    for _try in range(8):           # keep selling until flat: one IoC can fill only part
+                        left = {t: r.position(t) for t in T if r.position(t) > 1e-9}
+                        if not left: break
+                        for t, q in left.items():
+                            b_ = r.top_of_book(t)["yes_bid"]
+                            if b_: sell(t, b_, q, xi, f"stop: bail (try {_try + 1})")
+                        time.sleep(1.5)
                     log(f"stopped out: positions now {[r.position(t) for t in T]}"); break
                 elif first_leg_t and now - first_leg_t > PAIR_TAKE_S and len(need) == 1:
                     t = need[0]
