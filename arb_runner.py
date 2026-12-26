@@ -14,7 +14,7 @@ from datetime import datetime
 import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
-SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 10000, 0.03, 40
+SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 10000, 0.03, 24
 MAX_HOURS = 48           # sets on games ending within this many hours (money is tied up until settlement)
 TAKE_MAX = 1.00          # a half-filled set is finished at the ask while it costs <= $1.00 (break-even, never one-sided)
 SCAN_MAX = 0.99          # start on sets whose bids sum <= 99c; the bot still bids them at <= MAX_SET (98c) by shading the favourite
