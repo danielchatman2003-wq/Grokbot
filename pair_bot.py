@@ -31,6 +31,8 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
+FAV_FIRST = NO_ADDS and "--any-order" not in sys.argv   # arb mode: bid only the favourite until it fills, then the rest
+                                             # (underdog legs filling first are the ones left one-sided when the favourite runs)
 CLOSE_GUARD_S = _arg("--close-guard", 0)    # stop bidding this many seconds before close; finish the set at the asks if it still fits
 EXIT_EDGE = _arg("--exit-edge", 0.01)        # close the whole set early once bids - taker fees >= cost + this
 MAX_CYCLES = int(_arg("--cycles", 1))        # arb mode: buy the set again after an early close, up to this many times
@@ -287,7 +289,12 @@ def main():
                         if 0 < excess <= 0.02:          # shade the favourite's bid down to make the pair fit
                             fav = max(T, key=lambda u: bids[u]); bids[fav] = round(bids[fav] - excess, 2)
                     if all(bids.values()) and (sum(bids[t] for t in need) + (cost if len(need) < len(T) else 0)) <= PAIR_MAX:
+                        fav_t = max(T, key=lambda u: bk[u]["yes_bid"] or 0)
                         for t in need:
+                            if FAV_FIRST and len(need) == len(T) and t != fav_t:
+                                o = orders.pop(t, None)          # favourite first: no underdog bid until it fills
+                                if o: cancel(o[0], t, xi)
+                                continue
                             o = orders.get(t)
                             if o and abs(o[1] - bids[t]) < 1e-6: continue
                             if o: cancel(o[0], t, xi)
