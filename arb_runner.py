@@ -150,7 +150,7 @@ def main():
             live = len(building())
             if live < MAX_LIVE:
                 live_games = started_events()
-                cands = [c for c in scan(series) if c[2] not in st["done"] and c[2] not in procs and c[2] not in live_games]
+                cands = [c for c in scan(series) if c[2] not in st["done"] and c[2] not in procs and c[2] in live_games]   # live games only (user's call)
                 bal = balances()
                 for cost, negvol, e, xi in cands:
                     if live >= MAX_LIVE: break
