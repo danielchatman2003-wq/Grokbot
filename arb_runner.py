@@ -15,6 +15,7 @@ import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
 SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 10000, 0.03, 8
+COOLDOWN_S = 900         # wait this long before trying the same game again
 MAX_HOURS = 48           # sets on games ending within this many hours (money is tied up until settlement)
 TAKE_MAX = 1.00          # a half-filled set is finished at the ask while it costs <= $1.00 (break-even, never one-sided)
 SCAN_MAX = 0.99          # start on sets whose bids sum <= 99c; the bot still bids them at <= MAX_SET (98c) by shading the favourite
@@ -140,6 +141,7 @@ def scan(series):
 
 def main():
     st = json.load(open(STATE)) if os.path.exists(STATE) else {"done": []}
+    last_try = st.get("last_try", {})   # event -> time of the last start: a game can be traded again after COOLDOWN_S
     series = [s["ticker"] for s in r._get("/series", {"category": "Sports"}).get("series", []) if s["ticker"].endswith(("GAME", "MATCH"))]
     log(f"auto-arb on: {len(series)} sports series | set <= {int(MAX_SET*100)}c, vol >= {MIN_VOL:,}, spread <= {int(MAX_SPREAD*100)}c, max {MAX_LIVE} live")
     procs = {}
@@ -150,7 +152,7 @@ def main():
             live = len(building())
             if live < MAX_LIVE:
                 live_games = started_events()
-                cands = [c for c in scan(series) if c[2] not in st["done"] and c[2] not in procs and c[2] in live_games]   # live games only (user's call)
+                cands = [c for c in scan(series) if time.time() - last_try.get(c[2], 0) > COOLDOWN_S and c[2] not in procs and c[2] in live_games]   # live games only (user's call)
                 bal = balances()
                 for cost, negvol, e, xi in cands:
                     if live >= MAX_LIVE: break
@@ -164,7 +166,7 @@ def main():
                     L = f"{LOGDIR}/arb_{e}.log"
                     procs[e] = subprocess.Popen(["python3", "-W", "ignore", "-u", "pair_bot.py", e, "--take-first", "--stop-timer", "60", "--pair-max", f"{MAX_SET:.2f}",
                                                  "--take-max", f"{TAKE_MAX:.2f}", "--no-adds"] + (["--close-guard", "240", "--cycles", "1"] if e.startswith(RACE) else []), stdout=open(L, "a"), stderr=subprocess.STDOUT)
-                    st["done"].append(e); json.dump(st, open(STATE, "w"))
+                    last_try[e] = time.time(); st["last_try"] = last_try; json.dump(st, open(STATE, "w"))
                     log(f"START arb {e}: bids sum {int(cost*100)}c, volume {-negvol:,.0f}, exchange {xi} | log {L}")
                     bal[xi] = bal.get(xi, 0) - cost; live += 1
                     time.sleep(3)
