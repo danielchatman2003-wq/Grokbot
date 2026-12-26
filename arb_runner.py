@@ -14,7 +14,8 @@ from datetime import datetime
 import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
-SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.98, 20000, 0.03, 3
+SCAN_S, MAX_SET, MIN_VOL, MAX_SPREAD, MAX_LIVE = 180, 0.99, 20000, 0.03, 3
+TAKE_MAX = 1.00          # a half-filled set is finished at the ask while it costs <= $1.00 (break-even, never one-sided)
 SCAN_MAX = 0.99          # start on sets whose bids sum <= 99c; the bot still bids them at <= MAX_SET (98c) by shading the favourite
 LOGDIR = "/tmp/claude-0/s/540899621761/scratchpad"
 STATE = "data/arb_runner.json"
@@ -48,14 +49,21 @@ RACE_ON = False                      # paused 2026-12-23: a 4/5 partial set was 
 RESERVE = 0.60   # kept free on an exchange while an arb bot there may need to re-place a bid
 
 
-def reserve(xi):
-    """RESERVE for each running arb bot on exchange xi."""
+def building():
+    """Running arb bots whose set is still being built (they have resting orders). Bots holding a finished set don't count."""
     out = subprocess.run("pgrep -af 'pair_bot.py .*--no-adds'", shell=True, capture_output=True, text=True).stdout
-    n = 0
+    running = set()
     for line in out.splitlines():
         parts = line.split()
-        if "pair_bot.py" not in parts: continue
-        e = parts[parts.index("pair_bot.py") + 1]
+        if "pair_bot.py" in parts: running.add(parts[parts.index("pair_bot.py") + 1])
+    resting = {o["ticker"].rsplit("-", 1)[0] for o in r._get("/portfolio/orders", {"status": "resting"}).get("orders", [])}
+    return running & resting
+
+
+def reserve(xi):
+    """RESERVE for each arb bot still building a set on exchange xi."""
+    n = 0
+    for e in building():
         try:
             m = r._get("/markets", {"event_ticker": e, "limit": 1}).get("markets", [])
             if m and int(m[0].get("exchange_index") or 0) == xi: n += 1
@@ -118,7 +126,7 @@ def main():
         try:
             for e, p in list(procs.items()):
                 if p.poll() is not None: log(f"{e}: arb bot finished"); procs.pop(e)
-            live = int(subprocess.run("pgrep -fc 'pair_bot.py .*--no-adds'", shell=True, capture_output=True, text=True).stdout.strip() or 0)
+            live = len(building())
             if live < MAX_LIVE:
                 cands = [c for c in scan(series) if c[2] not in st["done"] and c[2] not in procs]
                 bal = balances()
@@ -133,7 +141,7 @@ def main():
                         time.sleep(1.5); bal = balances()
                     L = f"{LOGDIR}/arb_{e}.log"
                     procs[e] = subprocess.Popen(["python3", "-W", "ignore", "-u", "pair_bot.py", e, "--pair-max", f"{MAX_SET:.2f}",
-                                                 "--take-max", "0.99", "--no-adds"] + (["--close-guard", "240", "--cycles", "1"] if e.startswith(RACE) else []), stdout=open(L, "a"), stderr=subprocess.STDOUT)
+                                                 "--take-max", f"{TAKE_MAX:.2f}", "--no-adds"] + (["--close-guard", "240", "--cycles", "1"] if e.startswith(RACE) else []), stdout=open(L, "a"), stderr=subprocess.STDOUT)
                     st["done"].append(e); json.dump(st, open(STATE, "w"))
                     log(f"START arb {e}: bids sum {int(cost*100)}c, volume {-negvol:,.0f}, exchange {xi} | log {L}")
                     bal[xi] = bal.get(xi, 0) - cost; live += 1
