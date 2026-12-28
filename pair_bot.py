@@ -53,7 +53,8 @@ FAV_FIRST = NO_ADDS and "--any-order" not in sys.argv   # arb mode: bid only the
 CLOSE_GUARD_S = _arg("--close-guard", 0)    # stop bidding this many seconds before close; finish the set at the asks if it still fits
 EXIT_EDGE = _arg("--exit-edge", 0.01)        # close the whole set early once bids - taker fees >= cost + this
 MAX_CYCLES = int(_arg("--cycles", 1))        # arb mode: buy the set again after an early close, up to this many times
-LEVELS, HOLD_S, MAX_ADDS, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 3, 0.50
+LEVELS, HOLD_S, ADD_MIN_PX = (0.60, 0.70, 0.80), 300, 0.50
+MAX_ADDS = int(_arg("--max-adds", 3))   # total adds across BOTH sides (a comeback side gets loaded too)
 ADD_MAX_PX = _arg("--add-max", 0.90)
 STOP_LOSS_C, ORDER_TTL_S = 30, 60
 r = KalshiREST()
