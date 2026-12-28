@@ -28,6 +28,18 @@ def log_results():
             if e in logs and e not in done:
                 w.writerow([e, round(c, 3), round(p, 3), round(p - c, 3)])
 
+def in_play(e):
+    """True unless Kalshi's live feed says the game has not started yet (no feed = trust the schedule)."""
+    try:
+        for m in r._get("/milestones", {"related_event_ticker": e, "limit": 5}).get("milestones", []):
+            d = r._get(f"/live_data/milestone/{m['id']}", {}).get("live_data", {}).get("details", {})
+            st = str(d.get("status") or "").lower()
+            if st in ("not_started", "scheduled", "pre", "pregame"): return False
+    except Exception:
+        pass
+    return True
+
+
 def pick():
     live = a.started_events(); run = running()
     if len(run) >= MAX_GAMES: return []
@@ -40,6 +52,7 @@ def pick():
         for m in ms: evs[m["event_ticker"]].append(m)
         for e, v in evs.items():
             if len(v) != 2 or e not in live or e in run or e.startswith(("KXE", "KXDARTS")): continue   # esports/darts swing too fast for a 2-leg pair
+            if not in_play(e): continue                    # scheduled start passed but play hasn't begun
             b = [float(m.get("yes_bid_dollars") or 0) for m in v]; aa = [float(m.get("yes_ask_dollars") or 0) for m in v]
             vol = sum(float(m.get("volume_fp") or 0) for m in v)
             if not all(b) or not all(aa) or vol < MIN_VOL or sum(b) > 1.01 + 1e-9: continue
