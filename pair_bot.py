@@ -38,6 +38,13 @@ BB_ADD_MAX = _arg("--bb-add-max", 0.95)     # ...while the leader costs less tha
 TAKER_START = "--taker-start" in sys.argv   # pair legs bought at the asks (prices sum <= PAIR_MAX, fees extra); adds stay maker
 TAKER_FEE_ROOM = 0.0     # taker legs: asks must sum to <= PAIR_MAX (user rule: both sides at 101c)
 LOCK_STEP = _arg("--lock-step", 0.02)     # each new (maker) lock must add at least this over the existing locked profit
+MOMENTUM = "--momentum" in sys.argv     # load by the direction the game/market is going (replaces time/score rules)
+MOM_S = int(_arg("--mom-s", 120))         # look-back window
+MOM_C = _arg("--mom-c", 0.06)             # a side's price up this much in the window = the game is going its way
+MOM_MIN_PX, MOM_MAX_PX = _arg("--mom-min", 0.15), _arg("--mom-max", 0.92)
+MOM_COOL_S = int(_arg("--mom-cool", 90))  # at most one load per side per this many seconds
+MOM_ORDER_S = 45                          # an unfilled load bid is pulled after this (no chasing)
+MOM_MAX_IMB = _arg("--mom-max-imb", 3)    # never hold more than this many extra on one side (risk cap)
 MAX_POS = _arg("--max-pos", 99)          # no adds once a side holds this many (e.g. 10 -> stop at 10/10)
 CASH_MIN = _arg("--cash-min", 0.10)        # sell both sides early when that banks at least this much
 LOCK_MIN = _arg("--lock-min", 0.02)        # loaded: buy the other side when that locks at least this much profit on every outcome
@@ -245,6 +252,7 @@ def main():
     peak, last_hedge, locked, recovered = {}, 0, False, {}
     watch_t, watch_line = 0, None
     base_pl = None
+    mom_hist, mom_last = {}, {}
     even_sure = None
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
@@ -540,6 +548,33 @@ def main():
                         for t in sorted(T, key=lambda u: bk[u].get("yes_bid_size") or 0):
                             if not sell(t, bk[t]["yes_bid"], q, xi, "early close"):
                                 log(f"WARNING: {name[t]} did not fully sell: retrying at the next bid")
+            elif MOMENTUM and not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9:
+                # ---- DIRECTION loads (all sports, any time): load whichever side the market is moving towards
+                #      (its mid up MOM_C+ over the last MOM_S seconds), even at a bad price; the maker LOCK above then
+                #      turns it into a guaranteed profit when the other side gets cheap. Bounded by MOM_MAX_IMB.
+                for t in T:
+                    if mid[t] is not None:
+                        mom_hist.setdefault(t, []).append((now, mid[t]))
+                        mom_hist[t] = [(x, y) for x, y in mom_hist[t] if now - x <= MOM_S]
+                for t in T:
+                    o = orders.get(t); m_ = mid[t]; b_, a_ = bk[t]["yes_bid"], bk[t]["yes_ask"]
+                    other = [u for u in T if u != t]
+                    px_ = round(min(b_ + 0.01, a_ - 0.01), 2) if b_ and a_ else None
+                    if o and o[3] == "mom":
+                        if now - o[2] > MOM_ORDER_S:                       # the move is over: don't chase
+                            cancel(o[0], t, xi); orders.pop(t, None)
+                        elif px_ and px_ - o[1] >= 0.01 and now - o[2] > 8:  # follow it up while the move lasts
+                            cancel(o[0], t, xi); orders.pop(t, None)
+                            oid = bid(t, px_, xi, f"load (follow) {name[t]}")
+                            if oid: orders[t] = (oid, px_, o[2], "mom")
+                        continue
+                    if o or m_ is None or not px_ or not (MOM_MIN_PX <= m_ <= MOM_MAX_PX): continue
+                    lo_ = min(y for _, y in mom_hist.get(t, [(now, m_)]))
+                    if m_ - lo_ < MOM_C - 1e-9 or now - mom_last.get(t, 0) < MOM_COOL_S: continue
+                    if pos[t] - min(pos[u] for u in other) >= MOM_MAX_IMB - 1e-9: continue
+                    oid = bid(t, px_, xi, f"load: {name[t]} moving {100*lo_:.0f}c -> {100*m_:.0f}c in {MOM_S}s")
+                    if oid:
+                        orders[t] = (oid, px_, now, "mom"); adds += 1; mom_last[t] = now; mom_hist[t] = [(now, m_)]
             elif not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9 and bb_on and bb and bb[3] == "inprogress" and bb[0] is not None:
                 a_, h_, stage = bb[0], bb[1], bb[2]
                 lead_t, lead = (away_t, a_ - h_) if a_ > h_ else (home_t, h_ - a_)
