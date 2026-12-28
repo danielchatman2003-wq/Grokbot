@@ -562,7 +562,7 @@ def main():
                     px_ = round(min(b_ + 0.01, a_ - 0.01), 2) if b_ and a_ else None
                     if o and o[3] == "mom":
                         if now - o[2] > MOM_ORDER_S:                       # the move is over: don't chase
-                            cancel(o[0], t, xi); orders.pop(t, None)
+                            cancel(o[0], t, xi); orders.pop(t, None); adds -= 1   # unfilled: doesn't use up a load
                         elif px_ and px_ - o[1] >= 0.01 and now - o[2] > 8:  # follow it up while the move lasts
                             cancel(o[0], t, xi); orders.pop(t, None)
                             oid = bid(t, px_, xi, f"load (follow) {name[t]}")
