@@ -435,6 +435,12 @@ def main():
                         excess = round(sum(bids.values()) - PAIR_MAX, 4)
                         if 0 < excess <= 0.02:          # shade the favourite's bid down to make the pair fit
                             fav = max(T, key=lambda u: bids[u]); bids[fav] = round(bids[fav] - excess, 2)
+                        elif excess < 0:                # user's rule: the pair is bid at exactly $1.00, not below.
+                            for u in sorted(T, key=lambda u: bids[u]):   # raise the underdog first, then the favourite,
+                                ask_u = bk[u]["yes_ask"] or 1.0          # each staying 1c under its ask (maker)
+                                gap = round(PAIR_MAX - sum(bids.values()), 2)
+                                if gap <= 0: break
+                                bids[u] = round(min(bids[u] + gap, ask_u - 0.01), 2)
                     if BREAKS_ONLY and not paused and len(need) == len(T):
                         for t in list(orders): cancel(orders.pop(t)[0], t, xi)   # play is live: no resting bids
                     elif TAKE_FIRST and len(need) == len(T) and NO_ADDS:
