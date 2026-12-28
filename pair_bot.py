@@ -482,8 +482,9 @@ def main():
                         log(f"TAKER START: buying {', '.join(name[t] + ' @ ' + str(int(round(100*asks_[t]))) + 'c' for t in need)} at the asks")
                         for t in need: take(t, asks_[t], xi, "taker start")
                         time.sleep(1.5); continue
-                    if BREAKS_ONLY and not paused and len(need) == len(T):
-                        for t in list(orders): cancel(orders.pop(t)[0], t, xi)   # play is live: no resting bids
+                    if (TAKER_START or (BREAKS_ONLY and not paused)) and len(need) == len(T):
+                        # user's rule: a new pair is ONLY taken at the asks (<= PAIR_MAX); no resting maker legs (no one-sided fills)
+                        for t in list(orders): cancel(orders.pop(t)[0], t, xi)
                     elif TAKE_FIRST and len(need) == len(T) and NO_ADDS:
                         fav_t = max(T, key=lambda u: bk[u]["yes_bid"] or 0); a_ = bk[fav_t]["yes_ask"]
                         rest = [t for t in T if t != fav_t]
