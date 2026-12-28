@@ -697,7 +697,7 @@ def main():
                     # user's rule: loads TAKE the ask (fill now, ~1c fee); locks stay maker
                     take_n(t, a_, 1, xi, f"load: {name[t]} moving {100*lo_:.0f}c -> {100*m_:.0f}c in {MOM_S}s")
                     adds += 1; mom_last[t] = now; mom_hist[t] = [(now, m_)]; time.sleep(1.5)
-            elif not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9 and bb_on and bb and bb[3] == "inprogress" and bb[0] is not None:
+            elif not PROTECT and not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9 and bb_on and bb and bb[3] == "inprogress" and bb[0] is not None:
                 a_, h_, stage = bb[0], bb[1], bb[2]
                 lead_t, lead = (away_t, a_ - h_) if a_ > h_ else (home_t, h_ - a_)
                 # backtested rule (363 NBA games): only in the last 6 minutes, lead 8+ (96% won, ~+6c per buy).
@@ -717,7 +717,7 @@ def main():
                     oid = bid(lead_t, bk[lead_t]["yes_bid"], xi, f"add: {name[lead_t]} leads by {lead} with {clock_min:.1f} min left")
                     if oid:
                         orders[lead_t] = (oid, bk[lead_t]["yes_bid"], now, "bb-add"); score_keys.add(key); adds += 1
-            elif not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9 and score_on and score and score["live"]:
+            elif not PROTECT and not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9 and score_on and score and score["live"]:
                 s0, s1 = score["sets"]; g0, g1 = score["games"]
                 for i in (0, 1):
                     t = side_t[i]; o = orders.get(t)
@@ -737,7 +737,7 @@ def main():
                     oid = bid(t, bk[t]["yes_bid"], xi, "add: " + why)
                     if oid:
                         orders[t] = (oid, bk[t]["yes_bid"], now, "score-add"); score_keys.add(key); adds += 1
-            elif not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9 and not bb_on:
+            elif not PROTECT and not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9 and not bb_on:
                 for t in T:
                     m_ = mid[t]
                     if m_ is None: continue
