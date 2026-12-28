@@ -240,6 +240,7 @@ def main():
     cycles, realized, closing = 0, 0.0, False
     peak, last_hedge, locked, recovered = {}, 0, False, {}
     watch_t, watch_line = 0, None
+    base_pl = None
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
         now = time.time()
@@ -308,7 +309,8 @@ def main():
             mid = {t: (bk[t]["yes_bid"] + bk[t]["yes_ask"]) / 2 if bk[t]["yes_bid"] and bk[t]["yes_ask"] else None for t in T}
             value = sum(pos[t] * (bk[t]["yes_bid"] or 0) for t in T)
             pl_c = 100 * (value - cost)
-            if pl_c <= -STOP_LOSS_C and not stop:
+            if base_pl is None: base_pl = min(pl_c, 0)     # a loss we started with doesn't block loading to recover it
+            if pl_c <= base_pl - STOP_LOSS_C and not stop:
                 stop = True; log(f"STOP: down {pl_c:.0f}c marked at the bids: no more adds")
             # ---- CASH OUT: selling everything at the bids (after taker fees) beats what we spent by CASH_MIN
             if not NO_ADDS and any(pos[t] > 0 for t in T) and all(bk[t]["yes_bid"] or pos[t] <= 0 for t in T):
