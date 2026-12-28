@@ -46,7 +46,10 @@ MOM_COOL_S = int(_arg("--mom-cool", 90))  # at most one load per side per this m
 MOM_ORDER_S = 45                          # an unfilled load bid is pulled after this (no chasing)
 MOM_MAX_IMB = _arg("--mom-max-imb", 3)    # never hold more than this many extra on one side (risk cap)
 PROTECT = "--protect" in sys.argv          # keep more contracts on the current leader (buys the new leader after a comeback)
-LEAD_MIN = _arg("--lead-min", 0.55)          # a side counts as winning once it's priced at least this
+LEAD_MIN = _arg("--lead-min", 0.55)
+LEAD_MAX_PX = _arg("--lead-max-px", 0.75)    # new math: only buy the +1 while the leader costs <= 75c
+LEAD_MAX_BUYS = _arg("--lead-max-buys", 2)   # ...and at most 2 extra contracts per game
+TIE_EVEN = "--tie-even" in sys.argv          # off: hold the +1 through ties (tie-up buys locked losses)          # a side counts as winning once it's priced at least this
 PROT_C = _arg("--prot-c", 0.10)              # its price up this much within MOM_S seconds
 PROT_MAX = _arg("--prot-max", 0.70)          # ...and costing at most this
 MAX_POS = _arg("--max-pos", 99)          # no adds once a side holds this many (e.g. 10 -> stop at 10/10)
@@ -287,6 +290,8 @@ def main():
     mom_hist, mom_last = {}, {}
     prot_hist, prot_last = {}, 0.0
     cur_lead_t = None
+    import os as _os
+    lead_buys = float(open(f"data/leadbuys_{EVENT}.txt").read() or 0) if _os.path.exists(f"data/leadbuys_{EVENT}.txt") else 0.0
     even_sure = start_even_sure
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
@@ -397,7 +402,7 @@ def main():
                 if score_lead_t and score_lead_t != "tie": cur_lead_t = score_lead_t           # the score decides the winner
                 elif score_lead_t is None and all(mid[t] is not None for t in T):             # no score feed: use the price
                     cur_lead_t = max(T, key=lambda u: mid[u]) if max(mid.values()) >= LEAD_MIN - 1e-9 else None
-                if score_lead_t == "tie" and now - prot_last > 45:
+                if TIE_EVEN and score_lead_t == "tie" and now - prot_last > 45:
                     # user's rule: tied game -> keep both sides EVEN, wait for a winning edge
                     lt_ = min(T, key=lambda u: pos[u]); ht_ = max(T, key=lambda u: pos[u]); kd = round(pos[ht_] - pos[lt_], 2); a_ = bk[lt_]["yes_ask"]
                     if kd >= 0.01 and a_ and a_ <= MOM_MAX_PX + 1e-9:
@@ -408,7 +413,7 @@ def main():
                         time.sleep(2); continue
                 if cur_lead_t:
                     lead_t = cur_lead_t; oth_t = [u for u in T if u != lead_t][0]; a_ = bk[lead_t]["yes_ask"]
-                    if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= MOM_MAX_PX + 1e-9
+                    if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= LEAD_MAX_PX + 1e-9 and lead_buys < LEAD_MAX_BUYS - 1e-9
                             and now - prot_last > 45 and max(pos.values()) < MAX_POS - 1e-9):
                         k_ = round(pos[oth_t] - pos[lead_t] + 1, 2)
                         o_ = orders.get(lead_t)
@@ -416,6 +421,7 @@ def main():
                         log(f"LEADER: {name[lead_t]} is winning ({100*(mid[lead_t] or 0):.0f}c) and we hold {pos[lead_t]:g} vs {pos[oth_t]:g}: "
                             f"buying {k_:g} at the ask {100*a_:.0f}c")
                         take_n(lead_t, a_, k_, xi, "leader"); prot_last = now
+                        lead_buys += k_; open(f"data/leadbuys_{EVENT}.txt", "w").write(str(lead_buys))
                         time.sleep(2); continue
             # ---- LOCK PROFIT: loaded on one side; buying the extra (a - b) of the other side makes every outcome pay a,
             #      so profit = a - cost - (a - b) * price_paid. Do it as soon as that is >= LOCK_MIN for sure.
