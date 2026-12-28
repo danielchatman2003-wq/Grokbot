@@ -468,7 +468,11 @@ def main():
                             if oid: orders[t] = (oid, px, now, "pair")
                     elif all(bids.values()) and (sum(bids[t] for t in need) + (cost if len(need) < len(T) else 0)) <= PAIR_MAX:
                         fav_t = max(T, key=lambda u: bk[u]["yes_bid"] or 0)
-                        for t in need:
+                        # lower bids first, then raise: the resting pair must never total more than PAIR_MAX
+                        for t in sorted(need, key=lambda u: bids[u] - (orders[u][1] if u in orders else 0)):
+                            others = sum(orders[u][1] for u in need if u != t and u in orders) + (cost if len(need) < len(T) else 0)
+                            if others + bids[t] > PAIR_MAX + 1e-9:
+                                continue                              # would push the pair over $1.00: wait for the others to come down
                             if FAV_FIRST and len(need) == len(T) and t != fav_t:
                                 o = orders.pop(t, None)          # favourite first: no underdog bid until it fills
                                 if o: cancel(o[0], t, xi)
