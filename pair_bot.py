@@ -32,6 +32,9 @@ PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at t
 PAIR_TAKE_S = 180     # (no longer used for timing: the other leg is bought when the filled leg starts losing)
 LOSE_MOVE = _arg("--lose-move", 0.03)       # pair half-filled: buy the other side once the filled side's bid drops this far below what we paid
 LOCK_MIN = _arg("--lock-min", 0.02)        # loaded: buy the other side when that locks at least this much profit on every outcome
+RECOVER_MAX = int(_arg("--recover-max", 6))      # at most this many contracts bought on the other side to recover
+RECOVER_LOSS = _arg("--recover-loss", 0.05)      # ...enough that if it wins we lose at most this (0 = break even)
+RECOVER_MAX_PX = _arg("--recover-max-px", 0.85)  # ...only while it costs at most this
 HEDGE_DROP = _arg("--hedge-drop", 0.08)     # loaded on one side: buy 1 of the other side when that side's price falls this far from its peak
 HEDGE_MAX_PX = _arg("--hedge-max", 0.60)    # ...only while the other side costs at most this
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
@@ -220,7 +223,7 @@ def main():
     held_since, added, adds = {}, set(), restart_adds   # a restart keeps the add count (extra contracts already held)
     first_leg_t, stop, last_status = None, False, 0
     cycles, realized, closing = 0, 0.0, False
-    peak, last_hedge, locked = {}, 0, False
+    peak, last_hedge, locked, recovered = {}, 0, False, {}
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
         now = time.time()
@@ -292,17 +295,23 @@ def main():
                         log(f"LOCK PROFIT: buying {k_:g} {name[lo_t]} @ {100*a_:.0f}c -> every outcome pays ${pos[hi_t]:.2f} on ${cost + k_*(a_+taker_fee(a_)):.2f}: +{100*sure:.1f}c guaranteed")
                         for _ in range(int(k_)): take(lo_t, a_, xi, "lock profit")
                         locked = True; time.sleep(2); continue
-            # ---- hedge: loaded on one side and it starts losing -> buy the other side back toward even
+            # ---- RECOVER: loaded on one side and the OTHER side has taken over as favourite. Buy the fewest k of the
+            #      other side (k <= RECOVER_MAX) so that if it wins we break even or lose at most RECOVER_LOSS:
+            #      other side wins -> pays (b + k); we have spent cost + k*(p + fee)  =>  k >= (cost - b - RECOVER_LOSS) / (1 - p - fee)
             if not NO_ADDS and pair_done:
                 hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u])
-                if pos[hi_t] - pos[lo_t] >= 1 - 1e-9 and mid.get(hi_t):
-                    pk = peak.get(hi_t, 0)
-                    if mid[hi_t] > pk: peak[hi_t] = mid[hi_t]
-                    elif mid[hi_t] <= pk - HEDGE_DROP + 1e-9 and bk[lo_t]["yes_ask"] and bk[lo_t]["yes_ask"] <= HEDGE_MAX_PX and now - last_hedge > 30:
-                        log(f"HEDGE: {name[hi_t]} fell from {100*pk:.0f}c to {100*mid[hi_t]:.0f}c while we're loaded on it: buying 1 {name[lo_t]} @ {100*bk[lo_t]['yes_ask']:.0f}c")
-                        take(lo_t, bk[lo_t]["yes_ask"], xi, "hedge: favourite losing"); last_hedge = now; peak[hi_t] = mid[hi_t]
-                else:
-                    peak.clear()
+                p_ = bk[lo_t]["yes_ask"]; hb, lb = bk[hi_t]["yes_bid"] or 0, bk[lo_t]["yes_bid"] or 0
+                if (pos[hi_t] - pos[lo_t] >= 1 - 1e-9 and p_ and lb > hb and p_ <= RECOVER_MAX_PX
+                        and recovered.get(lo_t, 0) < RECOVER_MAX and now - last_hedge > 20):
+                    edge = 1 - p_ - taker_fee(p_)
+                    short = cost - pos[lo_t] - RECOVER_LOSS            # what the other side still has to cover
+                    if short > 0 and edge > 0:
+                        k = min(RECOVER_MAX - recovered.get(lo_t, 0), math.ceil(short / edge - 1e-9))
+                        win_lo = pos[lo_t] + k - cost - k * (p_ + taker_fee(p_)); win_hi = pos[hi_t] - cost - k * (p_ + taker_fee(p_))
+                        log(f"RECOVER: {name[lo_t]} took over ({100*lb:.0f}c vs {100*hb:.0f}c): buying {k} @ {100*p_:.0f}c -> "
+                            f"if {name[lo_t]} wins {100*win_lo:+.0f}c, if {name[hi_t]} wins {100*win_hi:+.0f}c")
+                        for _ in range(k): take(lo_t, p_, xi, "recover")
+                        recovered[lo_t] = recovered.get(lo_t, 0) + k; last_hedge = now; time.sleep(2); continue
             # ---- 1. pair
             def set_exit_ok():   # loading mode, before any add: is selling the whole set now worth cost + EXIT_EDGE?
                 q_ = min(pos[t] for t in T)
