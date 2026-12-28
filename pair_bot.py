@@ -45,7 +45,8 @@ MOM_MIN_PX, MOM_MAX_PX = _arg("--mom-min", 0.55), _arg("--mom-max", 0.92)   # fa
 MOM_COOL_S = int(_arg("--mom-cool", 90))  # at most one load per side per this many seconds
 MOM_ORDER_S = 45                          # an unfilled load bid is pulled after this (no chasing)
 MOM_MAX_IMB = _arg("--mom-max-imb", 3)    # never hold more than this many extra on one side (risk cap)
-PROTECT = "--protect" in sys.argv          # even up at the ask when the lighter side starts a comeback
+PROTECT = "--protect" in sys.argv          # keep more contracts on the current leader (buys the new leader after a comeback)
+LEAD_MIN = _arg("--lead-min", 0.55)          # a side counts as winning once it's priced at least this
 PROT_C = _arg("--prot-c", 0.10)              # its price up this much within MOM_S seconds
 PROT_MAX = _arg("--prot-max", 0.70)          # ...and costing at most this
 MAX_POS = _arg("--max-pos", 99)          # no adds once a side holds this many (e.g. 10 -> stop at 10/10)
@@ -362,16 +363,18 @@ def main():
                     if mid[t] is not None:
                         prot_hist.setdefault(t, []).append((now, mid[t]))
                         prot_hist[t] = [(x, y) for x, y in prot_hist[t] if now - x <= MOM_S]
-                hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u]); k_ = round(pos[hi_t] - pos[lo_t], 2)
-                a_ = bk[lo_t]["yes_ask"]; m_ = mid[lo_t]
-                if k_ >= 0.01 and a_ and m_ is not None and now - prot_last > 60:
-                    lo_px = min(y for _, y in prot_hist.get(lo_t, [(now, m_)]))
-                    if m_ - lo_px >= PROT_C - 1e-9 and a_ <= PROT_MAX + 1e-9:
-                        o_ = orders.get(lo_t)
-                        if o_: cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
-                        log(f"PROTECT: {name[lo_t]} coming back {100*lo_px:.0f}c -> {100*m_:.0f}c: buying {k_:g} at the ask {100*a_:.0f}c "
-                            f"-> every outcome {100*(pos[hi_t] - cost - k_*(a_ + taker_fee(a_))):+.1f}c")
-                        take_n(lo_t, a_, k_, xi, "protect"); prot_last = now; prot_hist[lo_t] = [(now, m_)]
+                # user's rule: ALWAYS hold more contracts on the side that is winning (the favourite). When the
+                # leader changes (a comeback), buy the new leader at the ask until it is the heavier side again.
+                if all(mid[t] is not None for t in T):
+                    lead_t = max(T, key=lambda u: mid[u]); oth_t = min(T, key=lambda u: mid[u]); a_ = bk[lead_t]["yes_ask"]
+                    if (mid[lead_t] >= LEAD_MIN - 1e-9 and pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= MOM_MAX_PX + 1e-9
+                            and now - prot_last > 45 and max(pos.values()) < MAX_POS - 1e-9):
+                        k_ = round(pos[oth_t] - pos[lead_t] + 1, 2)
+                        o_ = orders.get(lead_t)
+                        if o_: cancel(o_[0], lead_t, xi); orders.pop(lead_t, None)
+                        log(f"LEADER: {name[lead_t]} is winning ({100*mid[lead_t]:.0f}c) and we hold {pos[lead_t]:g} vs {pos[oth_t]:g}: "
+                            f"buying {k_:g} at the ask {100*a_:.0f}c")
+                        take_n(lead_t, a_, k_, xi, "leader"); prot_last = now
                         time.sleep(2); continue
             # ---- LOCK PROFIT: loaded on one side; buying the extra (a - b) of the other side makes every outcome pay a,
             #      so profit = a - cost - (a - b) * price_paid. Do it as soon as that is >= LOCK_MIN for sure.
