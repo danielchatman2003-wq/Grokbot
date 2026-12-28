@@ -358,7 +358,7 @@ def main():
             # ---- PROTECT (user's rule): we're heavier on one side and the OTHER side starts a comeback (its price jumps
             #      PROT_C+ in MOM_S seconds, e.g. a goal): buy the difference of it at the ask right away so a comeback can't
             #      leave us exposed. Watches every game, any sport; runs even when adds are off.
-            if PROTECT and pair_done:
+            if PROTECT and any(pos.values()):           # leader rule applies even before the pair is complete
                 for t in T:
                     if mid[t] is not None:
                         prot_hist.setdefault(t, []).append((now, mid[t]))
