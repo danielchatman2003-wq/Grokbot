@@ -261,6 +261,21 @@ def main():
     else:
         log("no Kalshi milestone found: price-hold adds only")
     side_t = {0: first_t, 1: [t for t in T if t != first_t][0]} if first_t else {}
+    # score leader for any sport with points (football, hockey, basketball, ...): map away/home to markets
+    sc_away_t = sc_home_t = None
+    if ms_:
+        ttl = ms_.get("title") or ""
+        def pick2(nm):
+            nm = nm.lower().replace(".", "")
+            return max(T, key=lambda t: sum(w in (name[t] or "").lower().replace(".", "") for w in nm.split()))
+        if " at " in ttl:
+            p2 = ttl.split(" at "); sc_away_t, sc_home_t = pick2(p2[0]), pick2(p2[1])
+        elif first_t:
+            other_ = [t for t in T if t != first_t][0]
+            is_home = (ms_.get("details") or {}).get("competitor1_is_home")
+            sc_home_t, sc_away_t = (first_t, other_) if is_home else (other_, first_t)
+        if sc_away_t == sc_home_t: sc_away_t = sc_home_t = None
+    score_lead_t, lead_poll_t = None, 0.0
     score, last_score_t, score_keys = None, 0, set()
     orders = {}                       # ticker -> (oid, price, placed_t, tag)
     held_since, added, adds = {}, set(), restart_adds   # a restart keeps the add count (extra contracts already held)
@@ -271,6 +286,7 @@ def main():
     base_pl = None
     mom_hist, mom_last = {}, {}
     prot_hist, prot_last = {}, 0.0
+    cur_lead_t = None
     even_sure = start_even_sure
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
@@ -365,14 +381,30 @@ def main():
                         prot_hist[t] = [(x, y) for x, y in prot_hist[t] if now - x <= MOM_S]
                 # user's rule: ALWAYS hold more contracts on the side that is winning (the favourite). When the
                 # leader changes (a comeback), buy the new leader at the ask until it is the heavier side again.
-                if all(mid[t] is not None for t in T):
-                    lead_t = max(T, key=lambda u: mid[u]); oth_t = min(T, key=lambda u: mid[u]); a_ = bk[lead_t]["yes_ask"]
-                    if (mid[lead_t] >= LEAD_MIN - 1e-9 and pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= MOM_MAX_PX + 1e-9
+                if ms_ and sc_away_t and now - lead_poll_t > 8:
+                    lead_poll_t = now
+                    try:
+                        dd = r._get(f"/live_data/milestone/{ms_['id']}", {}).get("live_data", {}).get("details", {})
+                        ap, hp = dd.get("away_points"), dd.get("home_points")
+                        if ap is None: ap, hp = dd.get("away_overall_score"), dd.get("home_overall_score")
+                        if ap is not None and hp is not None and str(dd.get("status") or "") not in ("not_started", ""):
+                            nl = sc_away_t if ap > hp else sc_home_t if hp > ap else "tie"
+                            if nl != score_lead_t: log(f"SCORE LEADER: {'tied' if nl == 'tie' else name[nl]} ({ap}-{hp} away-home)")
+                            score_lead_t = nl
+                    except Exception:
+                        pass
+                cur_lead_t = None
+                if score_lead_t and score_lead_t != "tie": cur_lead_t = score_lead_t           # the score decides the winner
+                elif score_lead_t is None and all(mid[t] is not None for t in T):             # no score feed: use the price
+                    cur_lead_t = max(T, key=lambda u: mid[u]) if max(mid.values()) >= LEAD_MIN - 1e-9 else None
+                if cur_lead_t:
+                    lead_t = cur_lead_t; oth_t = [u for u in T if u != lead_t][0]; a_ = bk[lead_t]["yes_ask"]
+                    if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= MOM_MAX_PX + 1e-9
                             and now - prot_last > 45 and max(pos.values()) < MAX_POS - 1e-9):
                         k_ = round(pos[oth_t] - pos[lead_t] + 1, 2)
                         o_ = orders.get(lead_t)
                         if o_: cancel(o_[0], lead_t, xi); orders.pop(lead_t, None)
-                        log(f"LEADER: {name[lead_t]} is winning ({100*mid[lead_t]:.0f}c) and we hold {pos[lead_t]:g} vs {pos[oth_t]:g}: "
+                        log(f"LEADER: {name[lead_t]} is winning ({100*(mid[lead_t] or 0):.0f}c) and we hold {pos[lead_t]:g} vs {pos[oth_t]:g}: "
                             f"buying {k_:g} at the ask {100*a_:.0f}c")
                         take_n(lead_t, a_, k_, xi, "leader"); prot_last = now
                         time.sleep(2); continue
@@ -384,7 +416,7 @@ def main():
                     # user's rule: exactly ONE more contract on the winner. Trim anything above +1 by a maker bid on the
                     # loser at its bid (never even it up, never pay the ask).
                     k2 = round(k_ - 1, 2); o_ = orders.get(lo_t)
-                    lead_ok = all(mid[t] is not None for t in T) and mid[hi_t] >= mid[lo_t]
+                    lead_ok = cur_lead_t == hi_t
                     b_ = bk[lo_t]["yes_bid"]; a2 = bk[lo_t]["yes_ask"]
                     px = round(min(b_, a2 - 0.01), 2) if b_ and a2 else 0
                     if k2 >= 0.01 and lead_ok and px >= 0.01:
