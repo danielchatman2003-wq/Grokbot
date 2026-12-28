@@ -205,8 +205,10 @@ def main():
     log(("DRY RUN " if DRY else "LIVE ") + f"{EVENT}: {name[T[0]]} vs {name[T[1]]} | exchange {xi} | balance ${bal.get(xi)}")
     # rebuild position and cost from every fill on these markets (so a restart keeps the true cost)
     pos, cost, seen_fills = {t: 0.0 for t in T}, 0.0, set()
+    all_fills = []
     for t in T:
         for f in r._get("/portfolio/fills", {"ticker": t, "limit": 200}).get("fills", []):
+            all_fills.append(f)
             d = 1 if f["book_side"] == "bid" else -1; n = float(f["count_fp"])
             pos[t] += d * n; cost += d * n * float(f["yes_price_dollars"]) + float(f.get("fee_cost") or 0)
             seen_fills.add(f["fill_id"])
@@ -221,6 +223,17 @@ def main():
             log(f"position check: {name[t]} fills say {pos[t]:g}, Kalshi says {p_:g}: using Kalshi")
             pos[t] = p_
     if any(pos.values()): log(f"starting positions {pos} | spent so far {100*cost:.0f}c")
+    # rebuild the locked-profit baseline after a restart: what the position guaranteed before the latest
+    # unmatched buys on the heavier side (so a new lock can never trade an existing lock down)
+    start_even_sure = None
+    if all(pos[t] > 0 for t in T):
+        hi_ = max(T, key=lambda u: pos[u]); k0 = round(pos[hi_] - min(pos.values()), 2); extra = 0.0
+        for f in sorted((f for f in all_fills if f["ticker"] == hi_ and f["book_side"] == "bid"), key=lambda f: f["created_time"], reverse=True):
+            if k0 <= 1e-9: break
+            n = min(float(f["count_fp"]), k0); fee_ = float(f.get("fee_cost") or 0) * n / max(float(f["count_fp"]), 1e-9)
+            extra += n * float(f["yes_price_dollars"]) + fee_; k0 -= n
+        start_even_sure = min(pos.values()) - (cost - extra)
+        log(f"locked baseline before the latest loads: {100*start_even_sure:+.1f}c (new locks must beat it)")
     restart_adds = int(round(max(pos.values()) - min(pos.values()))) if not NO_ADDS and all(p >= 1 for p in pos.values()) else 0
     pair_done = all(pos[t] >= 1 for t in T)
     ms_ = find_milestone(EVENT)
@@ -253,7 +266,7 @@ def main():
     watch_t, watch_line = 0, None
     base_pl = None
     mom_hist, mom_last = {}, {}
-    even_sure = None
+    even_sure = start_even_sure
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
         now = time.time()
