@@ -27,7 +27,7 @@ from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 EVENT = sys.argv[1]
 DRY = "--dry-run" in sys.argv
 def _arg(k, d):
-    return float(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
+    return float(sys.argv[len(sys.argv) - 1 - sys.argv[::-1].index(k) + 1]) if k in sys.argv else d   # last one wins (per-event overrides)
 PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most this
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180     # (no longer used for timing: the other leg is bought when the filled leg starts losing)
