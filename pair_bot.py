@@ -31,6 +31,7 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180     # (no longer used for timing: the other leg is bought when the filled leg starts losing)
 LOSE_MOVE = _arg("--lose-move", 0.03)       # pair half-filled: buy the other side once the filled side's bid drops this far below what we paid
+CASH_MIN = _arg("--cash-min", 0.10)        # sell both sides early when that banks at least this much
 LOCK_MIN = _arg("--lock-min", 0.02)        # loaded: buy the other side when that locks at least this much profit on every outcome
 RECOVER_MAX = int(_arg("--recover-max", 6))      # at most this many contracts bought on the other side to recover
 RECOVER_LOSS = _arg("--recover-loss", 0.05)      # ...enough that if it wins we lose at most this (0 = break even)
@@ -89,6 +90,15 @@ def take(ticker, price, xi, tag):
 
 def taker_fee(p):
     return math.ceil(100 * 0.07 * p * (1 - p) - 1e-9) / 100
+
+
+def take_n(ticker, price, n, xi, tag):
+    if DRY:
+        log(f"DRY take {n:g} {ticker.split('-')[-1]} @ {100*price:.0f}c ({tag})"); return
+    d = req("POST", "/portfolio/events/orders", {"ticker": ticker, "client_order_id": str(uuid.uuid4()), "side": "bid",
+            "count": f"{n:.2f}", "price": f"{price:.4f}", "time_in_force": "immediate_or_cancel",
+            "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi})
+    log(f"take {n:g} {ticker.split('-')[-1]} @ {100*price:.0f}c ({tag}) http {d['_http']} filled {d.get('fill_count')}")
 
 
 def sell(ticker, price, n, xi, tag):
@@ -283,18 +293,29 @@ def main():
             pl_c = 100 * (value - cost)
             if pl_c <= -STOP_LOSS_C and not stop:
                 stop = True; log(f"STOP: down {pl_c:.0f}c marked at the bids: no more adds")
+            # ---- CASH OUT: selling everything at the bids (after taker fees) beats what we spent by CASH_MIN
+            if not NO_ADDS and any(pos[t] > 0 for t in T) and all(bk[t]["yes_bid"] or pos[t] <= 0 for t in T):
+                gross = sum(pos[t] * (bk[t]["yes_bid"] - taker_fee(bk[t]["yes_bid"])) for t in T if pos[t] > 0)
+                deep = all((bk[t].get("yes_bid_size") or 0) >= pos[t] for t in T if pos[t] > 0)
+                sure_ = min(pos[t] for t in T)                  # what settlement pays for certain (complete sets)
+                if gross - cost >= CASH_MIN - 1e-9 and gross >= sure_ + 0.02 and deep:   # never sell a lock for less than it pays
+                    log(f"CASH OUT: selling everything at the bids nets ${gross:.2f} on ${cost:.2f} spent: +{100*(gross-cost):.0f}c")
+                    for t in list(orders): cancel(orders.pop(t)[0], t, xi)
+                    for t in T:
+                        if pos[t] > 0: sell(t, bk[t]["yes_bid"], pos[t], xi, "cash out")
+                    time.sleep(2); log(f"cashed out: positions now {[r.position(t) for t in T]}"); break
             # ---- LOCK PROFIT: loaded on one side; buying the extra (a - b) of the other side makes every outcome pay a,
             #      so profit = a - cost - (a - b) * price_paid. Do it as soon as that is >= LOCK_MIN for sure.
             if not NO_ADDS and pair_done:
                 hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u]); k_ = round(pos[hi_t] - pos[lo_t], 2)
-                if k_ < 1 - 1e-9: locked = False          # even again (lock filled): a later add can be locked again
+                if k_ < 0.01: locked = False              # even again (lock filled): a later add can be locked again
                 a_ = bk[lo_t]["yes_ask"]
-                if k_ >= 1 - 1e-9 and a_ and not locked:
+                if k_ >= 0.01 and a_ and (not locked or now - locked > 10):
                     sure = pos[hi_t] - cost - k_ * (a_ + taker_fee(a_))
                     if sure >= LOCK_MIN - 1e-9:
                         log(f"LOCK PROFIT: buying {k_:g} {name[lo_t]} @ {100*a_:.0f}c -> every outcome pays ${pos[hi_t]:.2f} on ${cost + k_*(a_+taker_fee(a_)):.2f}: +{100*sure:.1f}c guaranteed")
-                        for _ in range(int(k_)): take(lo_t, a_, xi, "lock profit")
-                        locked = True; time.sleep(2); continue
+                        take_n(lo_t, a_, k_, xi, "lock profit")
+                        locked = now; time.sleep(2); continue
             # ---- RECOVER: loaded on one side and the OTHER side has taken over as favourite. Buy the fewest k of the
             #      other side (k <= RECOVER_MAX) so that if it wins we break even or lose at most RECOVER_LOSS:
             #      other side wins -> pays (b + k); we have spent cost + k*(p + fee)  =>  k >= (cost - b - RECOVER_LOSS) / (1 - p - fee)
