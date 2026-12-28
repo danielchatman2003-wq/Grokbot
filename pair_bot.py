@@ -572,9 +572,10 @@ def main():
                     lo_ = min(y for _, y in mom_hist.get(t, [(now, m_)]))
                     if m_ - lo_ < MOM_C - 1e-9 or now - mom_last.get(t, 0) < MOM_COOL_S: continue
                     if pos[t] - min(pos[u] for u in other) >= MOM_MAX_IMB - 1e-9: continue
-                    oid = bid(t, px_, xi, f"load: {name[t]} moving {100*lo_:.0f}c -> {100*m_:.0f}c in {MOM_S}s")
-                    if oid:
-                        orders[t] = (oid, px_, now, "mom"); adds += 1; mom_last[t] = now; mom_hist[t] = [(now, m_)]
+                    if not (a_ <= MOM_MAX_PX + 1e-9): continue
+                    # user's rule: loads TAKE the ask (fill now, ~1c fee); locks stay maker
+                    take_n(t, a_, 1, xi, f"load: {name[t]} moving {100*lo_:.0f}c -> {100*m_:.0f}c in {MOM_S}s")
+                    adds += 1; mom_last[t] = now; mom_hist[t] = [(now, m_)]; time.sleep(1.5)
             elif not stop and adds < MAX_ADDS and max(pos.values()) < MAX_POS - 1e-9 and bb_on and bb and bb[3] == "inprogress" and bb[0] is not None:
                 a_, h_, stage = bb[0], bb[1], bb[2]
                 lead_t, lead = (away_t, a_ - h_) if a_ > h_ else (home_t, h_ - a_)
