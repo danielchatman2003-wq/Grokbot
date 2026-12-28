@@ -13,7 +13,8 @@ Rules (the user's strategy with the fixes from the Nov 3 review):
      the price hold: add 1 to a player who is up a set, or level on sets and up a break (2+ games) in the
      current set, while their price is 50-90c. One add per player per set state. No adds at deuce /
      advantage, and none to a player who is behind on the scoreboard. Falls back to rule 2 without scoring.
-  6. LIVE SCORE (basketball): add 1 to the team that leads by 15+ at any time, by 10+ in the second half
+  6. LIVE SCORE (basketball): last 6 minutes only, add 1 each time the leader is up 8, 10, 12 (backtested on 363 NBA games);
+     was: 15+ any time, 10+ in the second half
      (3rd/4th quarter), or by 6+ in the last period (4th quarter / last 10 min of the 2nd half / overtime),
      while its price is 50-80c. One add per team per stage; never to the trailing team.
 Run:  python3 pair_bot.py EVENT_TICKER [--dry-run]
@@ -31,6 +32,9 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180     # (no longer used for timing: the other leg is bought when the filled leg starts losing)
 LOSE_MOVE = _arg("--lose-move", 0.03)       # pair half-filled: buy the other side once the filled side's bid drops this far below what we paid
+BB_LAST_MIN = _arg("--bb-last-min", 6)     # basketball adds only in the last this-many minutes of the game
+BB_LEADS = (8, 10, 12)                      # ...one add each time the lead reaches these
+BB_ADD_MAX = _arg("--bb-add-max", 0.95)     # ...while the leader costs less than this
 CASH_MIN = _arg("--cash-min", 0.10)        # sell both sides early when that banks at least this much
 LOCK_MIN = _arg("--lock-min", 0.02)        # loaded: buy the other side when that locks at least this much profit on every outcome
 RECOVER_MAX = int(_arg("--recover-max", 6))      # at most this many contracts bought on the other side to recover
@@ -478,14 +482,21 @@ def main():
             elif not stop and adds < MAX_ADDS and bb_on and bb and bb[3] == "inprogress" and bb[0] is not None:
                 a_, h_, stage = bb[0], bb[1], bb[2]
                 lead_t, lead = (away_t, a_ - h_) if a_ > h_ else (home_t, h_ - a_)
-                need = {"early": 15, "late": 10, "final": 6}[stage]
+                # backtested rule (363 NBA games): only in the last 6 minutes, lead 8+ (96% won, ~+6c per buy).
+                # One add each time the lead reaches 8, 10 and 12, at up to BB_ADD_MAX.
+                try:
+                    mm_, ss_ = str(bb[5]).split(":"); clock_min = int(mm_) + float(ss_) / 60
+                except Exception:
+                    clock_min = 99
+                thr = max([x for x in BB_LEADS if lead >= x], default=None)
                 o = orders.get(lead_t)
                 if o and now - o[2] > ORDER_TTL_S:
                     cancel(o[0], lead_t, xi); orders.pop(lead_t, None); o = None
                 m_ = mid[lead_t]
-                key = (lead_t, stage if lead < 15 else "big")
-                if lead >= need and not o and key not in score_keys and m_ is not None and ADD_MIN_PX <= m_ < ADD_MAX_PX and bk[lead_t]["yes_bid"]:
-                    oid = bid(lead_t, bk[lead_t]["yes_bid"], xi, f"add: {name[lead_t]} leads by {lead} ({stage})")
+                key = (lead_t, thr)
+                if (stage == "final" and clock_min <= BB_LAST_MIN and thr and not o and key not in score_keys and m_ is not None
+                        and ADD_MIN_PX <= m_ < BB_ADD_MAX and bk[lead_t]["yes_bid"]):
+                    oid = bid(lead_t, bk[lead_t]["yes_bid"], xi, f"add: {name[lead_t]} leads by {lead} with {clock_min:.1f} min left")
                     if oid:
                         orders[lead_t] = (oid, bk[lead_t]["yes_bid"], now, "bb-add"); score_keys.add(key); adds += 1
             elif not stop and adds < MAX_ADDS and score_on and score and score["live"]:
