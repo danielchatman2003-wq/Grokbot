@@ -6,7 +6,7 @@ import collections, csv, os, subprocess, sys, time
 sys.argv = [sys.argv[0]]
 import arb_runner as a
 r = a.r
-MAX_GAMES, MIN_VOL = 1, 20000
+MAX_GAMES, MIN_VOL = 2, 20000
 
 def running():
     out = subprocess.run(["pgrep", "-af", "pair_bot.py"], capture_output=True, text=True).stdout.split("\n")
