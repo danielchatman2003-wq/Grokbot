@@ -401,7 +401,7 @@ def main():
                         pass
                 cur_lead_t = None
                 if score_lead_t and score_lead_t != "tie": cur_lead_t = score_lead_t           # the score decides the winner
-                elif score_lead_t is None and all(mid[t] is not None for t in T):             # no score feed: use the price
+                elif score_lead_t is None and not sc_away_t and all(mid[t] is not None for t in T):   # no score feed at all: use the price
                     cur_lead_t = max(T, key=lambda u: mid[u]) if max(mid.values()) >= LEAD_MIN - 1e-9 else None
                 if TIE_EVEN and score_lead_t == "tie" and now - prot_last > 45:
                     # user's rule: tied game -> keep both sides EVEN, wait for a winning edge
