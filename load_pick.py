@@ -1,12 +1,12 @@
 """Pick live two-team games for the loading bot (24/7 mode) and log results.
-Prints the events to start (up to MAX_GAMES running at once): live, 2 outcomes, YES bids sum <= $1.00,
+Prints the events to start (up to MAX_GAMES running at once): live, 2 outcomes, YES bids sum <= $1.01,
 volume >= 20k, spread <= 3c, neither side above 85c (room to load and to lock).
 Also appends finished games to data/load_results.csv (event, cost, payout, P&L)."""
 import collections, csv, os, subprocess, sys, time
 sys.argv = [sys.argv[0]]
 import arb_runner as a
 r = a.r
-MAX_GAMES, MIN_VOL = 4, 20000
+MAX_GAMES, MIN_VOL = 6, 20000
 
 def running():
     out = subprocess.run(["pgrep", "-af", "pair_bot.py"], capture_output=True, text=True).stdout.split("\n")
@@ -42,7 +42,7 @@ def pick():
             if len(v) != 2 or e not in live or e in run or e.startswith(("KXE", "KXDARTS")): continue   # esports/darts swing too fast for a 2-leg pair
             b = [float(m.get("yes_bid_dollars") or 0) for m in v]; aa = [float(m.get("yes_ask_dollars") or 0) for m in v]
             vol = sum(float(m.get("volume_fp") or 0) for m in v)
-            if not all(b) or not all(aa) or vol < MIN_VOL or sum(b) > 1.00 + 1e-9: continue
+            if not all(b) or not all(aa) or vol < MIN_VOL or sum(b) > 1.01 + 1e-9: continue
             if max(x - y for x, y in zip(aa, b)) > 0.03 + 1e-9 or max(b) > 0.75: continue
             cands.append((-vol, e))
     return [e for _, e in sorted(cands)[:MAX_GAMES - len(run)]]
