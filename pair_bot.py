@@ -397,6 +397,15 @@ def main():
                 if score_lead_t and score_lead_t != "tie": cur_lead_t = score_lead_t           # the score decides the winner
                 elif score_lead_t is None and all(mid[t] is not None for t in T):             # no score feed: use the price
                     cur_lead_t = max(T, key=lambda u: mid[u]) if max(mid.values()) >= LEAD_MIN - 1e-9 else None
+                if score_lead_t == "tie" and now - prot_last > 45:
+                    # user's rule: tied game -> keep both sides EVEN, wait for a winning edge
+                    lt_ = min(T, key=lambda u: pos[u]); ht_ = max(T, key=lambda u: pos[u]); kd = round(pos[ht_] - pos[lt_], 2); a_ = bk[lt_]["yes_ask"]
+                    if kd >= 0.01 and a_ and a_ <= MOM_MAX_PX + 1e-9:
+                        o_ = orders.get(lt_)
+                        if o_: cancel(o_[0], lt_, xi); orders.pop(lt_, None)
+                        log(f"TIE: evening up, buying {kd:g} {name[lt_]} at the ask {100*a_:.0f}c")
+                        take_n(lt_, a_, kd, xi, "tie even"); prot_last = now
+                        time.sleep(2); continue
                 if cur_lead_t:
                     lead_t = cur_lead_t; oth_t = [u for u in T if u != lead_t][0]; a_ = bk[lead_t]["yes_ask"]
                     if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= MOM_MAX_PX + 1e-9
