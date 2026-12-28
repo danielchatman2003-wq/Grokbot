@@ -37,6 +37,7 @@ BB_LEADS = (8, 10, 12)                      # ...one add each time the lead reac
 BB_ADD_MAX = _arg("--bb-add-max", 0.95)     # ...while the leader costs less than this
 TAKER_START = "--taker-start" in sys.argv   # pair legs bought at the asks (prices sum <= PAIR_MAX, fees extra); adds stay maker
 TAKER_FEE_ROOM = 0.03                       # second leg at the ask: what we paid (fees in) + its ask may exceed PAIR_MAX by the first leg's fee
+LOCK_STEP = _arg("--lock-step", 0.02)     # each new (maker) lock must add at least this over the existing locked profit
 CASH_MIN = _arg("--cash-min", 0.10)        # sell both sides early when that banks at least this much
 LOCK_MIN = _arg("--lock-min", 0.02)        # loaded: buy the other side when that locks at least this much profit on every outcome
 RECOVER_MAX = int(_arg("--recover-max", 6))      # at most this many contracts bought on the other side to recover
@@ -334,13 +335,28 @@ def main():
                     locked = False                        # even again (lock filled): a later add can be locked again
                     even_sure = min(pos[t] for t in T) - cost   # what the even position already guarantees
                 a_ = bk[lo_t]["yes_ask"]
-                if k_ >= 0.01 and a_ and (not locked or now - locked > 10):
-                    sure = pos[hi_t] - cost - k_ * (a_ + taker_fee(a_))
-                    # a new lock must ADD profit (its pair costs < $1), never trade an existing lock down
-                    if sure >= max(LOCK_MIN, (even_sure if even_sure is not None else -9) + 0.01) - 1e-9:
-                        log(f"LOCK PROFIT: buying {k_:g} {name[lo_t]} @ {100*a_:.0f}c -> every outcome pays ${pos[hi_t]:.2f} on ${cost + k_*(a_+taker_fee(a_)):.2f}: +{100*sure:.1f}c guaranteed")
-                        take_n(lo_t, a_, k_, xi, "lock profit")
-                        locked = now; time.sleep(2); continue
+                o_ = orders.get(lo_t)
+                if k_ >= 0.01 and a_:
+                    # MAKER lock (user's rule: maker only): rest a limit bid for the k cheap contracts at the highest price
+                    # that still ADDS profit over what the even position already guarantees; never pay the ask or a fee.
+                    target = max(LOCK_MIN, (even_sure if even_sure is not None else -9) + LOCK_STEP)
+                    mx = math.floor(100 * (pos[hi_t] - cost - target) / k_ + 1e-9) / 100
+                    px = round(min(mx, a_ - 0.01), 2)
+                    if px >= 0.01:
+                        if not o_ or o_[3] != "lock" or abs(o_[1] - px) >= 0.01 or now - o_[2] > 30:
+                            if o_: cancel(o_[0], lo_t, xi)
+                            d_ = req("POST", "/portfolio/events/orders", {"ticker": lo_t, "client_order_id": str(uuid.uuid4()), "side": "bid",
+                                     "count": f"{k_:.2f}", "price": f"{px:.4f}", "time_in_force": "good_till_canceled", "post_only": True,
+                                     "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi})
+                            oid_ = (d_.get("order") or {}).get("order_id") or d_.get("order_id")
+                            log(f"LOCK (maker): bid {k_:g} {name[lo_t]} @ {100*px:.0f}c -> if it fills every outcome pays ${pos[hi_t]:.2f}: "
+                                f"+{100*(pos[hi_t] - cost - k_*px):.1f}c guaranteed (http {d_['_http']})")
+                            if oid_: orders[lo_t] = (oid_, px, now, "lock")
+                            else: orders.pop(lo_t, None)
+                    elif o_ and o_[3] == "lock":
+                        cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
+                elif o_ and o_[3] == "lock":
+                    cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
             # ---- RECOVER: loaded on one side and the OTHER side has taken over as favourite. Buy the fewest k of the
             #      other side (k <= RECOVER_MAX) so that if it wins we break even or lose at most RECOVER_LOSS:
             #      other side wins -> pays (b + k); we have spent cost + k*(p + fee)  =>  k >= (cost - b - RECOVER_LOSS) / (1 - p - fee)
@@ -533,7 +549,7 @@ def main():
                     clock_min = 99
                 thr = max([x for x in BB_LEADS if lead >= x], default=None)
                 o = orders.get(lead_t)
-                if o and now - o[2] > ORDER_TTL_S:
+                if o and now - o[2] > ORDER_TTL_S and o[3] != "lock":
                     cancel(o[0], lead_t, xi); orders.pop(lead_t, None); o = None
                 m_ = mid[lead_t]
                 key = (lead_t, thr)
@@ -546,7 +562,7 @@ def main():
                 s0, s1 = score["sets"]; g0, g1 = score["games"]
                 for i in (0, 1):
                     t = side_t[i]; o = orders.get(t)
-                    if o and now - o[2] > ORDER_TTL_S:
+                    if o and now - o[2] > ORDER_TTL_S and o[3] != "lock":
                         cancel(o[0], t, xi); orders.pop(t, None); o = None
                     my_s, op_s = (s0, s1) if i == 0 else (s1, s0)
                     my_g, op_g = (g0, g1) if i == 0 else (g1, g0)
@@ -583,7 +599,7 @@ def main():
                             oid = bid(t, px_, xi, f"add (reprice) {name[t]}")
                             if oid: orders[t] = (oid, px_, now, o[3])
                         continue
-                    if o and now - o[2] > ORDER_TTL_S:
+                    if o and now - o[2] > ORDER_TTL_S and o[3] != "lock":
                         cancel(o[0], t, xi); orders.pop(t, None); o = None
                     if ready and not o and ADD_MIN_PX <= m_ < ADD_MAX_PX and px_:
                         L = max(ready)
