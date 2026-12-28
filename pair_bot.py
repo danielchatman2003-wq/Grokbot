@@ -191,6 +191,7 @@ def main():
             log(f"position check: {name[t]} fills say {pos[t]:g}, Kalshi says {p_:g}: using Kalshi")
             pos[t] = p_
     if any(pos.values()): log(f"starting positions {pos} | spent so far {100*cost:.0f}c")
+    restart_adds = int(round(max(pos.values()) - min(pos.values()))) if not NO_ADDS and all(p >= 1 for p in pos.values()) else 0
     pair_done = all(pos[t] >= 1 for t in T)
     ms_ = find_milestone(EVENT)
     first_id, first_t, score_on, bb_on, bb = None, None, False, False, None
@@ -215,7 +216,7 @@ def main():
     side_t = {0: first_t, 1: [t for t in T if t != first_t][0]} if first_t else {}
     score, last_score_t, score_keys = None, 0, set()
     orders = {}                       # ticker -> (oid, price, placed_t, tag)
-    held_since, added, adds = {}, set(), 0
+    held_since, added, adds = {}, set(), restart_adds   # a restart keeps the add count (extra contracts already held)
     first_leg_t, stop, last_status = None, False, 0
     cycles, realized, closing = 0, 0.0, False
     peak, last_hedge = {}, 0
