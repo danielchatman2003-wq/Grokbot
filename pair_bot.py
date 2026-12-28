@@ -243,6 +243,7 @@ def main():
     peak, last_hedge, locked, recovered = {}, 0, False, {}
     watch_t, watch_line = 0, None
     base_pl = None
+    even_sure = None
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
         now = time.time()
@@ -329,11 +330,14 @@ def main():
             #      so profit = a - cost - (a - b) * price_paid. Do it as soon as that is >= LOCK_MIN for sure.
             if not NO_ADDS and pair_done:
                 hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u]); k_ = round(pos[hi_t] - pos[lo_t], 2)
-                if k_ < 0.01: locked = False              # even again (lock filled): a later add can be locked again
+                if k_ < 0.01:
+                    locked = False                        # even again (lock filled): a later add can be locked again
+                    even_sure = min(pos[t] for t in T) - cost   # what the even position already guarantees
                 a_ = bk[lo_t]["yes_ask"]
                 if k_ >= 0.01 and a_ and (not locked or now - locked > 10):
                     sure = pos[hi_t] - cost - k_ * (a_ + taker_fee(a_))
-                    if sure >= LOCK_MIN - 1e-9:
+                    # a new lock must ADD profit (its pair costs < $1), never trade an existing lock down
+                    if sure >= max(LOCK_MIN, (even_sure if even_sure is not None else -9) + 0.01) - 1e-9:
                         log(f"LOCK PROFIT: buying {k_:g} {name[lo_t]} @ {100*a_:.0f}c -> every outcome pays ${pos[hi_t]:.2f} on ${cost + k_*(a_+taker_fee(a_)):.2f}: +{100*sure:.1f}c guaranteed")
                         take_n(lo_t, a_, k_, xi, "lock profit")
                         locked = now; time.sleep(2); continue
