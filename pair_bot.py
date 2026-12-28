@@ -29,7 +29,10 @@ def _arg(k, d):
     return float(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
 PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most this
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
-PAIR_TAKE_S = 180
+PAIR_TAKE_S = 180     # (no longer used for timing: the other leg is bought when the filled leg starts losing)
+LOSE_MOVE = _arg("--lose-move", 0.03)       # pair half-filled: buy the other side once the filled side's bid drops this far below what we paid
+HEDGE_DROP = _arg("--hedge-drop", 0.08)     # loaded on one side: buy 1 of the other side when that side's price falls this far from its peak
+HEDGE_MAX_PX = _arg("--hedge-max", 0.60)    # ...only while the other side costs at most this
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
 STOP_LOSS = _arg("--stop-loss", 0.10 if "--take-first" in sys.argv else 0.05)      # arb mode, one-sided: exit when selling the filled legs would lose this much
 STOP_TIMER_S = _arg("--stop-timer", 1200 if "--take-first" in sys.argv else 600)    # arb mode, one-sided this long: take the cheaper exit (finish at the asks, or sell the filled legs)
@@ -215,6 +218,7 @@ def main():
     held_since, added, adds = {}, set(), 0
     first_leg_t, stop, last_status = None, False, 0
     cycles, realized, closing = 0, 0.0, False
+    peak, last_hedge = {}, 0
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
         now = time.time()
@@ -274,6 +278,17 @@ def main():
             pl_c = 100 * (value - cost)
             if pl_c <= -STOP_LOSS_C and not stop:
                 stop = True; log(f"STOP: down {pl_c:.0f}c marked at the bids: no more adds")
+            # ---- hedge: loaded on one side and it starts losing -> buy the other side back toward even
+            if not NO_ADDS and pair_done:
+                hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u])
+                if pos[hi_t] - pos[lo_t] >= 1 - 1e-9 and mid.get(hi_t):
+                    pk = peak.get(hi_t, 0)
+                    if mid[hi_t] > pk: peak[hi_t] = mid[hi_t]
+                    elif mid[hi_t] <= pk - HEDGE_DROP + 1e-9 and bk[lo_t]["yes_ask"] and bk[lo_t]["yes_ask"] <= HEDGE_MAX_PX and now - last_hedge > 30:
+                        log(f"HEDGE: {name[hi_t]} fell from {100*pk:.0f}c to {100*mid[hi_t]:.0f}c while we're loaded on it: buying 1 {name[lo_t]} @ {100*bk[lo_t]['yes_ask']:.0f}c")
+                        take(lo_t, bk[lo_t]["yes_ask"], xi, "hedge: favourite losing"); last_hedge = now; peak[hi_t] = mid[hi_t]
+                else:
+                    peak.clear()
             # ---- 1. pair
             def set_exit_ok():   # loading mode, before any add: is selling the whole set now worth cost + EXIT_EDGE?
                 q_ = min(pos[t] for t in T)
@@ -340,8 +355,10 @@ def main():
                             if b_: sell(t, b_, q, xi, f"stop: bail (try {_try + 1})")
                         time.sleep(1.5)
                     log(f"stopped out: positions now {[r.position(t) for t in T]}"); break
-                elif first_leg_t and now - first_leg_t > PAIR_TAKE_S and len(need) == 1:
+                elif first_leg_t and len(need) == 1 and not NO_ADDS and (lambda h: bk[h]["yes_bid"] is not None and pos[h] > 0
+                        and bk[h]["yes_bid"] <= cost / pos[h] - LOSE_MOVE + 1e-9)([u for u in T if u not in need][0]):
                     t = need[0]
+                    log(f"FAVOURITE LOSING: {name[[u for u in T if u not in need][0]]} bid fell {LOSE_MOVE*100:.0f}c+ below what we paid: buying {name[t]} now")
                     a_ = bk[t]["yes_ask"]
                     fee_ = (int(100 * 0.07 * a_ * (1 - a_) + 0.9999) / 100) if a_ else 0
                     if a_ and cost + a_ + fee_ <= PAIR_TAKE_MAX + 1e-9:
