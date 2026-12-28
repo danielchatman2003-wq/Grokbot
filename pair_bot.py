@@ -451,7 +451,9 @@ def main():
                         # favourite is in: ALWAYS rest a limit order on the rest, priced so the whole set stays <= PAIR_MAX
                         room = PAIR_MAX - cost
                         for t in need:
-                            px = min(bids[t], int(100 * (room / len(need)) + 1e-9) / 100)
+                            # price the missing leg so the pair totals $1.00 (not below), staying 1c under the ask (maker)
+                            ask_ = bk[t]["yes_ask"] or 1.0
+                            px = min(int(100 * (room / len(need)) + 1e-9) / 100, round(ask_ - 0.01, 2))
                             if px < 0.01: continue
                             o = orders.get(t)
                             if o and abs(o[1] - px) < 1e-6: continue
