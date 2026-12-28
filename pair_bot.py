@@ -45,6 +45,9 @@ MOM_MIN_PX, MOM_MAX_PX = _arg("--mom-min", 0.55), _arg("--mom-max", 0.92)   # fa
 MOM_COOL_S = int(_arg("--mom-cool", 90))  # at most one load per side per this many seconds
 MOM_ORDER_S = 45                          # an unfilled load bid is pulled after this (no chasing)
 MOM_MAX_IMB = _arg("--mom-max-imb", 3)    # never hold more than this many extra on one side (risk cap)
+PROTECT = "--protect" in sys.argv          # even up at the ask when the lighter side starts a comeback
+PROT_C = _arg("--prot-c", 0.10)              # its price up this much within MOM_S seconds
+PROT_MAX = _arg("--prot-max", 0.70)          # ...and costing at most this
 MAX_POS = _arg("--max-pos", 99)          # no adds once a side holds this many (e.g. 10 -> stop at 10/10)
 CASH_MIN = _arg("--cash-min", 0.10)        # sell both sides early when that banks at least this much
 LOCK_MIN = _arg("--lock-min", 0.02)        # loaded: buy the other side when that locks at least this much profit on every outcome
@@ -266,6 +269,7 @@ def main():
     watch_t, watch_line = 0, None
     base_pl = None
     mom_hist, mom_last = {}, {}
+    prot_hist, prot_last = {}, 0.0
     even_sure = start_even_sure
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
@@ -350,6 +354,25 @@ def main():
                     for t in T:
                         if pos[t] > 0: sell(t, bk[t]["yes_bid"], pos[t], xi, "cash out")
                     time.sleep(2); log(f"cashed out: positions now {[r.position(t) for t in T]}"); break
+            # ---- PROTECT (user's rule): we're heavier on one side and the OTHER side starts a comeback (its price jumps
+            #      PROT_C+ in MOM_S seconds, e.g. a goal): buy the difference of it at the ask right away so a comeback can't
+            #      leave us exposed. Watches every game, any sport; runs even when adds are off.
+            if PROTECT and pair_done:
+                for t in T:
+                    if mid[t] is not None:
+                        prot_hist.setdefault(t, []).append((now, mid[t]))
+                        prot_hist[t] = [(x, y) for x, y in prot_hist[t] if now - x <= MOM_S]
+                hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u]); k_ = round(pos[hi_t] - pos[lo_t], 2)
+                a_ = bk[lo_t]["yes_ask"]; m_ = mid[lo_t]
+                if k_ >= 0.01 and a_ and m_ is not None and now - prot_last > 60:
+                    lo_px = min(y for _, y in prot_hist.get(lo_t, [(now, m_)]))
+                    if m_ - lo_px >= PROT_C - 1e-9 and a_ <= PROT_MAX + 1e-9:
+                        o_ = orders.get(lo_t)
+                        if o_: cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
+                        log(f"PROTECT: {name[lo_t]} coming back {100*lo_px:.0f}c -> {100*m_:.0f}c: buying {k_:g} at the ask {100*a_:.0f}c "
+                            f"-> every outcome {100*(pos[hi_t] - cost - k_*(a_ + taker_fee(a_))):+.1f}c")
+                        take_n(lo_t, a_, k_, xi, "protect"); prot_last = now; prot_hist[lo_t] = [(now, m_)]
+                        time.sleep(2); continue
             # ---- LOCK PROFIT: loaded on one side; buying the extra (a - b) of the other side makes every outcome pay a,
             #      so profit = a - cost - (a - b) * price_paid. Do it as soon as that is >= LOCK_MIN for sure.
             if not NO_ADDS and pair_done:
