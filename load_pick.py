@@ -22,6 +22,14 @@ def log_results():
         ev[e][0] += float(s.get("yes_total_cost_dollars") or 0) + float(s.get("no_total_cost_dollars") or 0) + float(s.get("fee_cost") or 0)
         ev[e][1] += float(s.get("revenue_dollars") or 0)
     logs = {f[5:-4] for f in os.listdir("/tmp/claude-0/s/540899621761/scratchpad") if f.startswith("load_")}
+    # settlement cost misses contracts sold before the end: use net cost from fills (buys - sales + fees) instead
+    for e in list(ev):
+        if e not in logs or e in done: continue
+        try:
+            ts = [m["ticker"] for m in r._get("/markets", {"event_ticker": e}).get("markets", [])]
+            fs = [f for t in ts for f in r._get("/portfolio/fills", {"ticker": t, "limit": 200}).get("fills", [])]
+            if fs: ev[e][0] = sum((1 if f["book_side"] == "bid" else -1) * float(f["yes_price_dollars"]) * float(f["count_fp"]) + float(f.get("fee_cost") or 0) for f in fs)
+        except Exception: pass
     with open(path, "a") as fh:
         w = csv.writer(fh)
         for e, (c, p) in ev.items():
