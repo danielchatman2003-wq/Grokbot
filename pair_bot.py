@@ -417,7 +417,8 @@ def main():
                         time.sleep(1.5)
                     log(f"stopped out: positions now {[r.position(t) for t in T]}"); break
                 elif first_leg_t and len(need) == 1 and not NO_ADDS and (lambda h: bk[h]["yes_bid"] is not None and pos[h] > 0
-                        and bk[h]["yes_bid"] <= cost / pos[h] - LOSE_MOVE + 1e-9)([u for u in T if u not in need][0]):
+                        and bk[h]["yes_bid"] <= cost / pos[h] - LOSE_MOVE + 1e-9)([u for u in T if u not in need][0]) \
+                        and bk[need[0]]["yes_ask"] and cost + bk[need[0]]["yes_ask"] + taker_fee(bk[need[0]]["yes_ask"]) <= PAIR_TAKE_MAX + 1e-9:
                     t = need[0]
                     log(f"FAVOURITE LOSING: {name[[u for u in T if u not in need][0]]} bid fell {LOSE_MOVE*100:.0f}c+ below what we paid: buying {name[t]} now")
                     a_ = bk[t]["yes_ask"]
@@ -444,7 +445,7 @@ def main():
                                 for t in list(orders): cancel(orders.pop(t)[0], t, xi)
                                 log(f"TAKE FIRST: buying {name[fav_t]} at the ask {100*a_:.0f}c (+{100*taker_fee(a_):.0f}c fee); underdog limit needs a {100*max(dip,0):.0f}c dip")
                                 take(fav_t, a_, xi, "favourite at the ask"); time.sleep(1.5); continue
-                    elif len(need) < len(T) and NO_ADDS and all(bids[t] for t in need):
+                    elif len(need) < len(T) and all(bids[t] for t in need):
                         # favourite is in: ALWAYS rest a limit order on the rest, priced so the whole set stays <= PAIR_MAX
                         room = PAIR_MAX - cost
                         for t in need:
