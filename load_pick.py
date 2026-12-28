@@ -43,7 +43,7 @@ def pick():
             b = [float(m.get("yes_bid_dollars") or 0) for m in v]; aa = [float(m.get("yes_ask_dollars") or 0) for m in v]
             vol = sum(float(m.get("volume_fp") or 0) for m in v)
             if not all(b) or not all(aa) or vol < MIN_VOL or sum(b) > 1.00 + 1e-9: continue
-            if max(x - y for x, y in zip(aa, b)) > 0.03 + 1e-9 or max(b) > 0.85: continue
+            if max(x - y for x, y in zip(aa, b)) > 0.03 + 1e-9 or max(b) > 0.75: continue
             cands.append((-vol, e))
     return [e for _, e in sorted(cands)[:MAX_GAMES - len(run)]]
 
