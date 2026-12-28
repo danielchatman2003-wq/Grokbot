@@ -31,6 +31,7 @@ PAIR_MAX = _arg("--pair-max", 1.00)          # pair bids must sum to at most thi
 PAIR_TAKE_MAX = _arg("--take-max", 1.02)     # finishing a half-filled pair at the ask: total incl. fee at most this
 PAIR_TAKE_S = 180     # (no longer used for timing: the other leg is bought when the filled leg starts losing)
 LOSE_MOVE = _arg("--lose-move", 0.03)       # pair half-filled: buy the other side once the filled side's bid drops this far below what we paid
+LOCK_MIN = _arg("--lock-min", 0.02)        # loaded: buy the other side when that locks at least this much profit on every outcome
 HEDGE_DROP = _arg("--hedge-drop", 0.08)     # loaded on one side: buy 1 of the other side when that side's price falls this far from its peak
 HEDGE_MAX_PX = _arg("--hedge-max", 0.60)    # ...only while the other side costs at most this
 NO_ADDS = "--no-adds" in sys.argv            # pure arb: pair only
@@ -219,7 +220,7 @@ def main():
     held_since, added, adds = {}, set(), restart_adds   # a restart keeps the add count (extra contracts already held)
     first_leg_t, stop, last_status = None, False, 0
     cycles, realized, closing = 0, 0.0, False
-    peak, last_hedge = {}, 0
+    peak, last_hedge, locked = {}, 0, False
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
         now = time.time()
@@ -279,6 +280,18 @@ def main():
             pl_c = 100 * (value - cost)
             if pl_c <= -STOP_LOSS_C and not stop:
                 stop = True; log(f"STOP: down {pl_c:.0f}c marked at the bids: no more adds")
+            # ---- LOCK PROFIT: loaded on one side; buying the extra (a - b) of the other side makes every outcome pay a,
+            #      so profit = a - cost - (a - b) * price_paid. Do it as soon as that is >= LOCK_MIN for sure.
+            if not NO_ADDS and pair_done:
+                hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u]); k_ = round(pos[hi_t] - pos[lo_t], 2)
+                if k_ < 1 - 1e-9: locked = False          # even again (lock filled): a later add can be locked again
+                a_ = bk[lo_t]["yes_ask"]
+                if k_ >= 1 - 1e-9 and a_ and not locked:
+                    sure = pos[hi_t] - cost - k_ * (a_ + taker_fee(a_))
+                    if sure >= LOCK_MIN - 1e-9:
+                        log(f"LOCK PROFIT: buying {k_:g} {name[lo_t]} @ {100*a_:.0f}c -> every outcome pays ${pos[hi_t]:.2f} on ${cost + k_*(a_+taker_fee(a_)):.2f}: +{100*sure:.1f}c guaranteed")
+                        for _ in range(int(k_)): take(lo_t, a_, xi, "lock profit")
+                        locked = True; time.sleep(2); continue
             # ---- hedge: loaded on one side and it starts losing -> buy the other side back toward even
             if not NO_ADDS and pair_done:
                 hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u])
