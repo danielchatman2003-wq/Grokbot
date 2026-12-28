@@ -483,9 +483,9 @@ def main():
                                 f"+{100*(pos[hi_t] - cost - k_*px):.1f}c guaranteed (http {d_['_http']})")
                             if oid_: orders[lo_t] = (oid_, px, now, "lock")
                             else: orders.pop(lo_t, None)
-                    elif o_ and o_[3] == "lock":
+                    elif o_ and o_[3] == "lock" and not PROTECT:
                         cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
-                elif o_ and o_[3] == "lock":
+                elif o_ and o_[3] == "lock" and not PROTECT:
                     cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
             # ---- RECOVER: loaded on one side and the OTHER side has taken over as favourite. Buy the fewest k of the
             #      other side (k <= RECOVER_MAX) so that if it wins we break even or lose at most RECOVER_LOSS:
