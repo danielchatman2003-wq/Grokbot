@@ -35,6 +35,8 @@ LOSE_MOVE = _arg("--lose-move", 0.03)       # pair half-filled: buy the other si
 BB_LAST_MIN = _arg("--bb-last-min", 6)     # basketball adds only in the last this-many minutes of the game
 BB_LEADS = (8, 10, 12)                      # ...one add each time the lead reaches these
 BB_ADD_MAX = _arg("--bb-add-max", 0.95)     # ...while the leader costs less than this
+TAKER_START = "--taker-start" in sys.argv   # pair legs bought at the asks (prices sum <= PAIR_MAX, fees extra); adds stay maker
+TAKER_FEE_ROOM = 0.03                       # second leg at the ask: what we paid (fees in) + its ask may exceed PAIR_MAX by the first leg's fee
 CASH_MIN = _arg("--cash-min", 0.10)        # sell both sides early when that banks at least this much
 LOCK_MIN = _arg("--lock-min", 0.02)        # loaded: buy the other side when that locks at least this much profit on every outcome
 RECOVER_MAX = int(_arg("--recover-max", 6))      # at most this many contracts bought on the other side to recover
@@ -441,6 +443,15 @@ def main():
                                 gap = round(PAIR_MAX - sum(bids.values()), 2)
                                 if gap <= 0: break
                                 bids[u] = round(min(bids[u] + gap, ask_u - 0.01), 2)
+                    asks_ = {t: bk[t]["yes_ask"] for t in need}
+                    if TAKER_START and all(asks_.values()) and (
+                            (len(need) == len(T) and sum(asks_.values()) <= PAIR_MAX + 1e-9) or
+                            (len(need) < len(T) and cost + sum(asks_.values()) <= PAIR_MAX + TAKER_FEE_ROOM + 1e-9)):
+                        # user's rule: start the pair as a taker (both legs at the asks, prices sum <= PAIR_MAX); loads stay maker
+                        for t in list(orders): cancel(orders.pop(t)[0], t, xi)
+                        log(f"TAKER START: buying {', '.join(name[t] + ' @ ' + str(int(round(100*asks_[t]))) + 'c' for t in need)} at the asks")
+                        for t in need: take(t, asks_[t], xi, "taker start")
+                        time.sleep(1.5); continue
                     if BREAKS_ONLY and not paused and len(need) == len(T):
                         for t in list(orders): cancel(orders.pop(t)[0], t, xi)   # play is live: no resting bids
                     elif TAKE_FIRST and len(need) == len(T) and NO_ADDS:
