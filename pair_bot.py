@@ -36,7 +36,7 @@ BB_LAST_MIN = _arg("--bb-last-min", 6)     # basketball adds only in the last th
 BB_LEADS = (8, 10, 12)                      # ...one add each time the lead reaches these
 BB_ADD_MAX = _arg("--bb-add-max", 0.95)     # ...while the leader costs less than this
 TAKER_START = "--taker-start" in sys.argv   # pair legs bought at the asks (prices sum <= PAIR_MAX, fees extra); adds stay maker
-TAKER_FEE_ROOM = 0.03                       # second leg at the ask: what we paid (fees in) + its ask may exceed PAIR_MAX by the first leg's fee
+TAKER_FEE_ROOM = 0.0     # taker legs: asks must sum to <= PAIR_MAX (user rule: both sides at 101c)
 LOCK_STEP = _arg("--lock-step", 0.02)     # each new (maker) lock must add at least this over the existing locked profit
 MAX_POS = _arg("--max-pos", 99)          # no adds once a side holds this many (e.g. 10 -> stop at 10/10)
 CASH_MIN = _arg("--cash-min", 0.10)        # sell both sides early when that banks at least this much
