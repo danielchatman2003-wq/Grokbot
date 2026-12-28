@@ -545,13 +545,24 @@ def main():
                         else: held_since.pop((t, L), None)
                     ready = [L for L in LEVELS if (t, L) not in added and (t, L) in held_since and now - held_since[(t, L)] >= HOLD_S]
                     o = orders.get(t)
+                    b_, a_ = bk[t]["yes_bid"], bk[t]["yes_ask"]
+                    px_ = round(min(b_ + 0.01, a_ - 0.01), 2) if b_ and a_ else b_      # 1c above the best bid, still a maker
+                    if o and str(o[3]).startswith("add"):
+                        # an unfilled add follows the price instead of expiring; cancelled only if the price leaves the range
+                        if not (m_ and ADD_MIN_PX <= m_ < ADD_MAX_PX):
+                            cancel(o[0], t, xi); orders.pop(t, None)
+                        elif px_ and abs(px_ - o[1]) >= 0.01 and now - o[2] > 10:
+                            cancel(o[0], t, xi); orders.pop(t, None)
+                            oid = bid(t, px_, xi, f"add (reprice) {name[t]}")
+                            if oid: orders[t] = (oid, px_, now, o[3])
+                        continue
                     if o and now - o[2] > ORDER_TTL_S:
                         cancel(o[0], t, xi); orders.pop(t, None); o = None
-                    if ready and not o and ADD_MIN_PX <= m_ < ADD_MAX_PX and bk[t]["yes_bid"]:
+                    if ready and not o and ADD_MIN_PX <= m_ < ADD_MAX_PX and px_:
                         L = max(ready)
-                        oid = bid(t, bk[t]["yes_bid"], xi, f"add: {name[t]} held >= {100*L:.0f}c for {HOLD_S//60} min")
+                        oid = bid(t, px_, xi, f"add: {name[t]} held >= {100*L:.0f}c for {HOLD_S//60} min")
                         if oid:
-                            orders[t] = (oid, bk[t]["yes_bid"], now, f"add{L}")
+                            orders[t] = (oid, px_, now, f"add{L}")
                             for LL in ready: added.add((t, LL))
                             adds += 1
             if now - last_status >= 60:
