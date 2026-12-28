@@ -261,7 +261,8 @@ def main():
                 pos[f["ticker"]] += d * n; cost += d * n * px + float(f.get("fee_cost") or 0)
                 log(f"FILL {'BOUGHT' if d > 0 else 'SOLD'} {n:g} {name[f['ticker']]} @ {100*px:.0f}c | pos {pos} | spent {100*cost:.0f}c")
                 o = orders.get(f["ticker"])
-                if o and d > 0: orders.pop(f["ticker"], None)
+                if o and d > 0:                 # cancel what's left of a part-filled order, or a re-placed one doubles up
+                    cancel(o[0], f["ticker"], xi); orders.pop(f["ticker"], None)
             if score_on and now - last_score_t >= 3:
                 last_score_t = now
                 try:
