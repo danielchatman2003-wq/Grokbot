@@ -41,7 +41,7 @@ LOCK_STEP = _arg("--lock-step", 0.02)     # each new (maker) lock must add at le
 MOMENTUM = "--momentum" in sys.argv     # load by the direction the game/market is going (replaces time/score rules)
 MOM_S = int(_arg("--mom-s", 120))         # look-back window
 MOM_C = _arg("--mom-c", 0.06)             # a side's price up this much in the window = the game is going its way
-MOM_MIN_PX, MOM_MAX_PX = _arg("--mom-min", 0.15), _arg("--mom-max", 0.92)
+MOM_MIN_PX, MOM_MAX_PX = _arg("--mom-min", 0.55), _arg("--mom-max", 0.92)   # favourite only (user rule): no underdog bounces
 MOM_COOL_S = int(_arg("--mom-cool", 90))  # at most one load per side per this many seconds
 MOM_ORDER_S = 45                          # an unfilled load bid is pulled after this (no chasing)
 MOM_MAX_IMB = _arg("--mom-max-imb", 3)    # never hold more than this many extra on one side (risk cap)
