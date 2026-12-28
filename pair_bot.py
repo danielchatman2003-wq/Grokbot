@@ -238,6 +238,7 @@ def main():
     first_leg_t, stop, last_status = None, False, 0
     cycles, realized, closing = 0, 0.0, False
     peak, last_hedge, locked, recovered = {}, 0, False, {}
+    watch_t, watch_line = 0, None
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
     while True:
         now = time.time()
@@ -292,6 +293,17 @@ def main():
                 log("no live game clock for this event: breaks-only mode can't run here, stopping")
                 for t in list(orders): cancel(orders.pop(t)[0], t, xi)
                 break
+            if ms_ and not bb_on and not score_on and now - watch_t >= 10:   # watch the live game for every other sport
+                watch_t = now
+                try:
+                    dd = r._get(f"/live_data/milestone/{ms_['id']}", {}).get("live_data", {}).get("details", {})
+                    line = dd.get("last_play") or f"{dd.get('away_score')}-{dd.get('home_score')} {dd.get('status') or ''}"
+                    wp = (dd.get("home_win_probability"), dd.get("away_win_probability"))
+                    if line != watch_line:
+                        watch_line = line
+                        log(f"GAME {line}" + (f" | feed win prob home {wp[0]:.0%} / away {wp[1]:.0%}" if None not in wp else ""))
+                except Exception as e:
+                    log(f"game feed error {str(e)[:60]}")
             mid = {t: (bk[t]["yes_bid"] + bk[t]["yes_ask"]) / 2 if bk[t]["yes_bid"] and bk[t]["yes_ask"] else None for t in T}
             value = sum(pos[t] * (bk[t]["yes_bid"] or 0) for t in T)
             pl_c = 100 * (value - cost)
