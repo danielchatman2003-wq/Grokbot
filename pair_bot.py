@@ -47,6 +47,7 @@ MOM_ORDER_S = 45                          # an unfilled load bid is pulled after
 MOM_MAX_IMB = _arg("--mom-max-imb", 3)    # never hold more than this many extra on one side (risk cap)
 PROTECT = "--protect" in sys.argv          # keep more contracts on the current leader (buys the new leader after a comeback)
 LEAD_MIN = _arg("--lead-min", 0.55)
+WIN_MIN = _arg("--win-min", 0.01)            # smallest guaranteed win worth locking
 LEAD_MAX_PX = _arg("--lead-max-px", 0.75)    # new math: only buy the +1 while the leader costs <= 75c
 LEAD_MAX_BUYS = _arg("--lead-max-buys", 2)   # ...and at most 2 extra contracts per game
 TIE_EVEN = "--tie-even" in sys.argv          # off: hold the +1 through ties (tie-up buys locked losses)          # a side counts as winning once it's priced at least this
@@ -411,6 +412,10 @@ def main():
                         log(f"TIE: evening up, buying {kd:g} {name[lt_]} at the ask {100*a_:.0f}c")
                         take_n(lt_, a_, kd, xi, "tie even"); prot_last = now
                         time.sleep(2); continue
+                # guarantee first: if evening up at the ask already locks a win, skip the leader buy (the lock below does it)
+                h_ = max(T, key=lambda u: pos[u]); l_ = min(T, key=lambda u: pos[u]); kk = round(pos[h_] - pos[l_], 2); al = bk[l_]["yes_ask"]
+                if kk >= 0.01 and al and pos[h_] - cost - kk * (al + taker_fee(al)) >= WIN_MIN - 1e-9:
+                    cur_lead_t = None
                 if cur_lead_t:
                     lead_t = cur_lead_t; oth_t = [u for u in T if u != lead_t][0]; a_ = bk[lead_t]["yes_ask"]
                     if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= LEAD_MAX_PX + 1e-9 and lead_buys < LEAD_MAX_BUYS - 1e-9
@@ -428,22 +433,31 @@ def main():
             if not NO_ADDS and pair_done:
                 hi_t = max(T, key=lambda u: pos[u]); lo_t = min(T, key=lambda u: pos[u]); k_ = round(pos[hi_t] - pos[lo_t], 2)
                 if PROTECT:
-                    # user's rule: exactly ONE more contract on the winner. Trim anything above +1 by a maker bid on the
-                    # loser at its bid (never even it up, never pay the ask).
-                    k2 = round(k_ - 1, 2); o_ = orders.get(lo_t)
-                    lead_ok = cur_lead_t == hi_t
-                    b_ = bk[lo_t]["yes_bid"]; a2 = bk[lo_t]["yes_ask"]
-                    px = round(min(b_, a2 - 0.01), 2) if b_ and a2 else 0
-                    if k2 >= 0.01 and lead_ok and px >= 0.01:
-                        if not o_ or o_[3] != "trim" or abs(o_[1] - px) >= 0.01 or abs(o_[4] - k2) >= 0.01:
-                            if o_: cancel(o_[0], lo_t, xi)
-                            d_ = req("POST", "/portfolio/events/orders", {"ticker": lo_t, "client_order_id": str(uuid.uuid4()), "side": "bid",
-                                     "count": f"{k2:.2f}", "price": f"{px:.4f}", "time_in_force": "good_till_canceled", "post_only": True,
-                                     "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi})
-                            oid_ = (d_.get("order") or {}).get("order_id") or d_.get("order_id")
-                            log(f"TRIM (maker): bid {k2:g} {name[lo_t]} @ {100*px:.0f}c to keep exactly +1 on {name[hi_t]} (http {d_['_http']})")
-                            if oid_: orders[lo_t] = (oid_, px, now, "trim", k2)
-                            else: orders.pop(lo_t, None)
+                    # user's rule: FIRST look for a guaranteed small win. Buying the k missing contracts of the lighter side
+                    # at price q makes every outcome pay pos[hi]; profit = pos[hi] - cost - k*q. If the ask already gives
+                    # >= WIN_MIN, take it now; otherwise rest a maker bid at the highest q that still guarantees WIN_MIN.
+                    o_ = orders.get(lo_t); a2 = bk[lo_t]["yes_ask"]
+                    if k_ >= 0.01 and a2:
+                        if pos[hi_t] - cost - k_ * (a2 + taker_fee(a2)) >= WIN_MIN - 1e-9 and now - prot_last > 10:
+                            if o_: cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
+                            log(f"GUARANTEE: buying {k_:g} {name[lo_t]} at the ask {100*a2:.0f}c -> every outcome pays ${pos[hi_t]:.2f} on "
+                                f"${cost + k_*(a2 + taker_fee(a2)):.2f}: +{100*(pos[hi_t] - cost - k_*(a2 + taker_fee(a2))):.1f}c")
+                            take_n(lo_t, a2, k_, xi, "guarantee"); prot_last = now
+                            time.sleep(2); continue
+                        px = min(math.floor(100 * (pos[hi_t] - cost - WIN_MIN) / k_ + 1e-9) / 100, round(a2 - 0.01, 2))
+                        if px >= 0.01:
+                            if not o_ or o_[3] != "lock" or abs(o_[1] - px) >= 0.01 or abs(o_[4] - k_) >= 0.01:
+                                if o_: cancel(o_[0], lo_t, xi)
+                                d_ = req("POST", "/portfolio/events/orders", {"ticker": lo_t, "client_order_id": str(uuid.uuid4()), "side": "bid",
+                                         "count": f"{k_:.2f}", "price": f"{px:.4f}", "time_in_force": "good_till_canceled", "post_only": True,
+                                         "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi})
+                                oid_ = (d_.get("order") or {}).get("order_id") or d_.get("order_id")
+                                log(f"GUARANTEE (maker): bid {k_:g} {name[lo_t]} @ {100*px:.0f}c -> if it fills every outcome wins "
+                                    f"+{100*(pos[hi_t] - cost - k_*px):.1f}c (http {d_['_http']})")
+                                if oid_: orders[lo_t] = (oid_, px, now, "lock", k_)
+                                else: orders.pop(lo_t, None)
+                        elif o_ and o_[3] in ("trim", "lock"):
+                            cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
                     elif o_ and o_[3] in ("trim", "lock"):
                         cancel(o_[0], lo_t, xi); orders.pop(lo_t, None)
                     k_ = 0.0                                     # no full lock in this mode
