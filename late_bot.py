@@ -16,6 +16,9 @@ def _arg(k, d):
     return float(sys.argv[sys.argv.index(k) + 1]) if k in sys.argv else d
 MIN_PX, MAX_PX = _arg("--min-px", 0.70), _arg("--max-px", 0.90)
 SIZE, MAX_OPEN, WIN_MIN = _arg("--size", 1), int(_arg("--max-open", 3)), _arg("--win-min", 0.01)
+RN1 = "--rn1" in sys.argv                        # RN1 mode: open a taker pair <= PAIR_MAX, load the score leader as it climbs, lock late
+PAIR_MAX, LOAD_LO, LOAD_HI = _arg("--pair-max", 1.01), _arg("--load-lo", 0.40), _arg("--load-hi", 0.80)
+MAX_EXTRA, MAX_LOADS = _arg("--max-extra", 1), int(_arg("--max-loads", 3))
 r = KalshiREST()
 
 def log(s): print(f"[late] {time.strftime('%H:%M:%S', time.gmtime())} {s}", flush=True)
@@ -32,9 +35,11 @@ def order(t, side, n, px, xi, tif="immediate_or_cancel", post=False):
     d["_http"] = x.status_code
     return d
 
-def cancel(oid):
+def cancel(oid, ticker=None):
     P = f"{API_PREFIX}/portfolio/events/orders/{oid}"
-    requests.delete(REST_BASE + P, headers=signed_headers(r.key_id, r.key, "DELETE", P), timeout=10)
+    x = requests.delete(REST_BASE + P, params={"market_ticker": ticker, "exchange_index": xi} if ticker else None,
+                        headers=signed_headers(r.key_id, r.key, "DELETE", P), timeout=10)
+    if x.status_code >= 300: log(f"cancel failed http {x.status_code} {x.text[:100]}")
 
 def resting(t):
     return [o for o in r._get("/portfolio/orders", {"status": "resting"}).get("orders", []) if o["ticker"] == t]
@@ -51,18 +56,18 @@ def open_events():
 def need_lead(typ):
     t = (typ or "").lower()
     if t.startswith("basketball"): return 6
-    if "american" in t or t.startswith("football_nfl") or t.startswith("football_ncaa") or t == "football": return 8
+    if "american" in t or t.startswith("football"): return 8      # Kalshi calls American football "football_game"; soccer is "soccer_*"
     if t.startswith("baseball"): return 2
     return 1
 
 def score_lead(ms_id, typ):
-    """(diff, status): diff = |away - home| in points/goals (sets for tennis), 0 when unknown."""
+    """(diff, status, leader side 'away'/'home'/None): diff = |away - home|, 0 when unknown."""
     d = r._get(f"/live_data/milestone/{ms_id}", {}).get("live_data", {}).get("details", {})
     a, h = d.get("away_points"), d.get("home_points")
     if a is None: a, h = d.get("away_overall_score"), d.get("home_overall_score")
     if a is None: a, h = d.get("away_score"), d.get("home_score")
-    try: return abs(float(a) - float(h)), str(d.get("status") or "").lower()
-    except Exception: return 0, str(d.get("status") or "").lower()
+    try: return abs(float(a) - float(h)), str(d.get("status") or "").lower(), ("away" if float(a) > float(h) else "home" if float(h) > float(a) else None)
+    except Exception: return 0, str(d.get("status") or "").lower(), None
 
 ms = r._get("/markets", {"event_ticker": EVENT})["markets"]
 T = [m["ticker"] for m in ms]; name = {m["ticker"]: m.get("yes_sub_title") for m in ms}
@@ -71,6 +76,24 @@ if len(T) != 2: log("not a two-outcome event, exiting"); sys.exit(0)
 mil = r._get("/milestones", {"related_event_ticker": EVENT, "limit": 5}).get("milestones", [])
 if not mil: log("no live score feed, exiting"); sys.exit(0)
 ms_id, typ = mil[0]["id"], mil[0].get("type")
+# map the feed's away/home to our two markets by team-name words ("Away at Home" title, else competitor1_is_home)
+side_t = {}
+_ttl = mil[0].get("title") or ""
+def _pick(nm):
+    nm = nm.lower().replace(".", "")
+    return max(T, key=lambda t: sum(w in (name[t] or "").lower().replace(".", "") for w in nm.split()))
+if " at " in _ttl:
+    _a, _h = _ttl.split(" at ", 1); side_t = {"away": _pick(_a), "home": _pick(_h)}
+elif " vs" in _ttl.lower():
+    _p = [x.strip() for x in _ttl.replace(" vs. ", " vs ").split(" vs ")]
+    try:
+        _d = r._get(f"/live_data/milestone/{ms_id}", {}).get("live_data", {}).get("details", {})
+        if len(_p) == 2:
+            t1, t2 = _pick(_p[0]), _pick(_p[1])
+            side_t = {"home": t1, "away": t2} if _d.get("competitor1_is_home") else {"away": t1, "home": t2}
+    except Exception: pass
+if len(set(side_t.values())) != 2: side_t = {}
+loads = 0; open_t = 0.0
 NEED = need_lead(typ)
 log(f"watching {name[T[0]]} vs {name[T[1]]} ({typ}): enter on a {NEED}+ lead with the leader at {100*MIN_PX:.0f}-{100*MAX_PX:.0f}c")
 
@@ -83,10 +106,38 @@ while True:
         bid = {t: float(mk[t].get("yes_bid_dollars") or 0) for t in T}
         ask = {t: float(mk[t].get("yes_ask_dollars") or 0) for t in T}
         pos = {t: r.position(t) for t in T}
-        diff, st = score_lead(ms_id, typ)
+        diff, st, lside = score_lead(ms_id, typ)
         fav = max(T, key=lambda t: bid[t]); oth = [t for t in T if t != fav][0]
+        live = st in ("inprogress", "live", "in_progress")
+        lead_t = side_t.get(lside) if (lside and diff >= NEED) else None
 
-        if max(pos.values()) == 0:
+        if RN1 and max(pos.values()) == 0:
+            # ---- RN1 OPEN: both sides as a taker when the asks sum to <= PAIR_MAX
+            if live and all(ask.values()) and sum(ask.values()) <= PAIR_MAX + 1e-9 and len(open_events() - {EVENT}) < MAX_OPEN:
+                log(f"PAIR OPEN: {name[T[0]]} {100*ask[T[0]]:.0f}c + {name[T[1]]} {100*ask[T[1]]:.0f}c = {100*sum(ask.values()):.0f}c, taking 1 each")
+                open_t = time.time()
+                for t in sorted(T, key=lambda u: -ask[u]):           # favourite first
+                    d = order(t, "bid", SIZE, ask[t], xi); log(f"  {name[t]} http {d['_http']} filled {d.get('fill_count')}")
+                time.sleep(2)
+        elif RN1 and min(pos.values()) == 0 and max(pos.values()) > 0 and time.time() - open_t < 90:
+            # ---- RN1 finish a half-filled open pair at up to PAIR_MAX
+            got = max(T, key=lambda t: pos[t]); miss = [t for t in T if t != got][0]
+            c = cost_of(T)
+            if ask[miss] and c / pos[got] + ask[miss] + fee(ask[miss]) <= PAIR_MAX + 0.01:
+                d = order(miss, "bid", pos[got], ask[miss], xi); log(f"PAIR FINISH: {name[miss]} at {100*ask[miss]:.0f}c http {d['_http']} filled {d.get('fill_count')}")
+        if RN1 and min(pos.values()) > 0 and live and lead_t and loads < MAX_LOADS:
+            # ---- RN1 LOAD: the score leader, as a taker, while its price is LOAD_LO..LOAD_HI, keeping it at most MAX_EXTRA ahead
+            o_t = [t for t in T if t != lead_t][0]
+            if pos[lead_t] - pos[o_t] < MAX_EXTRA - 1e-9 and LOAD_LO <= ask[lead_t] <= LOAD_HI:
+                k = min(SIZE, MAX_EXTRA - (pos[lead_t] - pos[o_t]))
+                log(f"LOAD: {name[lead_t]} leads by {diff:g}, buying {k:g} at the ask {100*ask[lead_t]:.0f}c")
+                d = order(lead_t, "bid", k, ask[lead_t], xi); log(f"  http {d['_http']} filled {d.get('fill_count')}")
+                if float(d.get("fill_count") or 0) > 0: loads += 1
+                time.sleep(2); continue
+
+        if RN1:
+            pass
+        elif max(pos.values()) == 0:
             # ---- ENTRY: clear lead on the scoreboard, price confirms, room under the 3-game cap
             if (st in ("inprogress", "live", "in_progress") and diff >= NEED and MIN_PX <= ask[fav] <= MAX_PX
                     and len(open_events() - {EVENT}) < MAX_OPEN):
@@ -94,25 +145,26 @@ while True:
                 d = order(fav, "bid", SIZE, ask[fav], xi)
                 log(f"  http {d['_http']} filled {d.get('fill_count')}")
                 time.sleep(2)
-        else:
+        if max(pos.values()) > 0 and not (RN1 and min(pos.values()) == 0 and time.time() - open_t < 90):
             hi = max(T, key=lambda t: pos[t]); lo = [t for t in T if t != hi][0]
             k = round(pos[hi] - pos[lo], 2)
             if k < 0.01:
+                for o in resting(lo) + resting(hi): cancel(o["order_id"], o["ticker"]); log("even again: cancelled a lock bid")
                 if time.time() - last_status > 120:
-                    c = cost_of(T); log(f"LOCKED: {pos[hi]:g} each, cost ${c:.2f} -> every outcome {pos[hi]-c:+.3f}"); last_status = time.time()
+                    c = cost_of(T); log(f"{'LOCKED' if pos[hi] >= c else 'EVEN (pair)'}: {pos[hi]:g} each, cost ${c:.2f} -> every outcome {pos[hi]-c:+.3f}"); last_status = time.time()
             else:
                 c = cost_of(T)
                 q = math.floor(100 * (pos[hi] - c - WIN_MIN) / k + 1e-9) / 100        # most we can pay per contract and still win
                 rest = resting(lo)
                 if q >= 0.01 and ask[lo] and ask[lo] + fee(ask[lo]) <= q:
-                    for o in rest: cancel(o["order_id"])
+                    for o in rest: cancel(o["order_id"], o["ticker"])
                     log(f"LOCK (taker): {name[lo]} ask {100*ask[lo]:.0f}c <= {100*q:.0f}c, buying {k:g}")
                     d = order(lo, "bid", k, ask[lo], xi); log(f"  http {d['_http']} filled {d.get('fill_count')}")
                 elif q >= 0.01:
                     px = min(q, round(ask[lo] - 0.01, 2)) if ask[lo] else q
                     cur = [o for o in rest if abs(float(o.get("yes_price_dollars") or 0) - px) < 0.005]
                     if not cur:
-                        for o in rest: cancel(o["order_id"])
+                        for o in rest: cancel(o["order_id"], o["ticker"])
                         d = order(lo, "bid", k, px, xi, tif="good_till_canceled", post=True)
                         log(f"LOCK BID: {k:g} {name[lo]} @ {100*px:.0f}c (fills -> every outcome {pos[hi]-c-k*px:+.3f}) http {d['_http']}")
                 if time.time() - last_status > 120:
