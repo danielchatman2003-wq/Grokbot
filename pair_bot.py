@@ -420,7 +420,7 @@ def main():
                     lead_t = cur_lead_t; oth_t = [u for u in T if u != lead_t][0]; a_ = bk[lead_t]["yes_ask"]
                     if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= LEAD_MAX_PX + 1e-9 and lead_buys < LEAD_MAX_BUYS - 1e-9
                             and now - prot_last > 45 and max(pos.values()) < MAX_POS - 1e-9):
-                        k_ = round(pos[oth_t] - pos[lead_t] + 1, 2)
+                        k_ = round(min(pos[oth_t] - pos[lead_t] + 1, LEAD_MAX_BUYS - lead_buys), 2)   # never past the 2-extra cap
                         o_ = orders.get(lead_t)
                         if o_: cancel(o_[0], lead_t, xi); orders.pop(lead_t, None)
                         log(f"LEADER: {name[lead_t]} is winning ({100*(mid[lead_t] or 0):.0f}c) and we hold {pos[lead_t]:g} vs {pos[oth_t]:g}: "
