@@ -93,7 +93,8 @@ elif " vs" in _ttl.lower():
             side_t = {"home": t1, "away": t2} if _d.get("competitor1_is_home") else {"away": t1, "home": t2}
     except Exception: pass
 if len(set(side_t.values())) != 2: side_t = {}
-loads = 0; open_t = 0.0
+_LF = f"data/late_loads_{EVENT}.txt"
+loads = int(open(_LF).read() or 0) if os.path.exists(_LF) else 0; open_t = 0.0   # load count survives restarts
 NEED = need_lead(typ)
 log(f"watching {name[T[0]]} vs {name[T[1]]} ({typ}): enter on a {NEED}+ lead with the leader at {100*MIN_PX:.0f}-{100*MAX_PX:.0f}c")
 
@@ -140,7 +141,7 @@ while True:
                 k = min(SIZE, MAX_EXTRA - (pos[lead_t] - pos[o_t]))
                 log(f"LOAD: {name[lead_t]} leads by {diff:g}, buying {k:g} at the ask {100*ask[lead_t]:.0f}c")
                 d = order(lead_t, "bid", k, ask[lead_t], xi); log(f"  http {d['_http']} filled {d.get('fill_count')}")
-                if float(d.get("fill_count") or 0) > 0: loads += 1
+                if float(d.get("fill_count") or 0) > 0: loads += 1; open(_LF, "w").write(str(loads))
                 time.sleep(2); continue
 
         if RN1:
