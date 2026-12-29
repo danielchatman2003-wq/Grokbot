@@ -117,16 +117,22 @@ while True:
                     and len(open_events() - {EVENT}) < MAX_OPEN):
                 log(f"PAIR OPEN: {name[T[0]]} {100*ask[T[0]]:.0f}c + {name[T[1]]} {100*ask[T[1]]:.0f}c = {100*sum(ask.values()):.0f}c, taking 1 each")
                 open_t = time.time()
-                for t in sorted(T, key=lambda u: -ask[u]):           # favourite first; no underdog unless the favourite filled
-                    d = order(t, "bid", SIZE, ask[t], xi); log(f"  {name[t]} http {d['_http']} filled {d.get('fill_count')}")
-                    if float(d.get("fill_count") or 0) <= 0: break
+                f_t, u_t = sorted(T, key=lambda u: -ask[u])          # favourite first; no underdog unless the favourite filled
+                f_px = round(min(ask[f_t] + 0.02, PAIR_MAX - ask[u_t]), 2)   # room above the ask so the order fills when the book ticks
+                d = order(f_t, "bid", SIZE, f_px, xi); got = float(d.get("fill_count") or 0)
+                log(f"  {name[f_t]} limit {100*f_px:.0f}c http {d['_http']} filled {got:g}")
+                if got > 0:
+                    paid = r.position(f_t) and cost_of([f_t]) / max(r.position(f_t), 1e-9)
+                    u_px = round(min(ask[u_t] + 0.02, PAIR_MAX + 0.01 - paid), 2)
+                    d = order(u_t, "bid", got, u_px, xi)
+                    log(f"  {name[u_t]} limit {100*u_px:.0f}c http {d['_http']} filled {d.get('fill_count')}")
                 time.sleep(2)
         elif RN1 and min(pos.values()) == 0 and max(pos.values()) > 0 and time.time() - open_t < 90:
             # ---- RN1 finish a half-filled open pair at up to PAIR_MAX
             got = max(T, key=lambda t: pos[t]); miss = [t for t in T if t != got][0]
             c = cost_of(T)
-            if ask[miss] and c / pos[got] + ask[miss] + fee(ask[miss]) <= PAIR_MAX + 0.01:
-                d = order(miss, "bid", pos[got], ask[miss], xi); log(f"PAIR FINISH: {name[miss]} at {100*ask[miss]:.0f}c http {d['_http']} filled {d.get('fill_count')}")
+            if ask[miss] and c / pos[got] + ask[miss] + fee(ask[miss]) <= PAIR_MAX + 0.02:
+                d = order(miss, "bid", pos[got], round(min(ask[miss] + 0.01, PAIR_MAX + 0.02 - c / pos[got]), 2), xi); log(f"PAIR FINISH: {name[miss]} at {100*ask[miss]:.0f}c http {d['_http']} filled {d.get('fill_count')}")
         if RN1 and min(pos.values()) > 0 and live and lead_t and loads < MAX_LOADS:
             # ---- RN1 LOAD: the score leader, as a taker, while its price is LOAD_LO..LOAD_HI, keeping it at most MAX_EXTRA ahead
             o_t = [t for t in T if t != lead_t][0]
