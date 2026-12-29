@@ -278,6 +278,9 @@ def main():
         elif first_t:
             other_ = [t for t in T if t != first_t][0]
             is_home = (ms_.get("details") or {}).get("competitor1_is_home")
+            if is_home is None:       # the milestone list has no details: read them from the live feed
+                try: is_home = r._get(f"/live_data/milestone/{ms_['id']}", {}).get("live_data", {}).get("details", {}).get("competitor1_is_home")
+                except Exception: pass
             sc_home_t, sc_away_t = (first_t, other_) if is_home else (other_, first_t)
         if sc_away_t == sc_home_t: sc_away_t = sc_home_t = None
     score_lead_t, lead_poll_t = None, 0.0
@@ -430,7 +433,7 @@ def main():
                     cur_lead_t = None
                 if cur_lead_t:
                     lead_t = cur_lead_t; oth_t = [u for u in T if u != lead_t][0]; a_ = bk[lead_t]["yes_ask"]
-                    if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and a_ <= LEAD_MAX_PX + 1e-9 and lead_buys < LEAD_MAX_BUYS - 1e-9
+                    if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and 0.40 <= a_ <= LEAD_MAX_PX + 1e-9 and lead_buys < LEAD_MAX_BUYS - 1e-9
                             and now - prot_last > 45 and max(pos.values()) < MAX_POS - 1e-9):
                         k_ = round(min(pos[oth_t] - pos[lead_t] + 1, LEAD_MAX_BUYS - lead_buys), 2)   # never past the 2-extra cap
                         o_ = orders.get(lead_t)
