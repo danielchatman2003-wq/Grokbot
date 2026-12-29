@@ -51,6 +51,7 @@ BB_LEAD_PTS = _arg("--bb-lead-pts", 6)       # basketball: a team only counts as
 WIN_MIN = _arg("--win-min", 0.01)            # smallest guaranteed win worth locking
 LEAD_MAX_PX = _arg("--lead-max-px", 0.75)    # new math: only buy the +1 while the leader costs <= 75c
 LEAD_MAX_BUYS = _arg("--lead-max-buys", 2)   # ...and at most 2 extra contracts per game
+LEAD_CHANGE_ONLY = "--lead-change-only" in sys.argv   # locked game: only load the other side if it takes the lead
 TIE_EVEN = "--tie-even" in sys.argv          # off: hold the +1 through ties (tie-up buys locked losses)          # a side counts as winning once it's priced at least this
 PROT_C = _arg("--prot-c", 0.10)              # its price up this much within MOM_S seconds
 PROT_MAX = _arg("--prot-max", 0.70)          # ...and costing at most this
@@ -296,6 +297,7 @@ def main():
     prot_hist, prot_last = {}, 0.0
     cur_lead_t = None
     import os as _os
+    init_lead_t = None
     lead_buys = float(open(f"data/leadbuys_{EVENT}.txt").read() or 0) if _os.path.exists(f"data/leadbuys_{EVENT}.txt") else 0.0
     even_sure = start_even_sure
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
@@ -431,6 +433,9 @@ def main():
                 h_ = max(T, key=lambda u: pos[u]); l_ = min(T, key=lambda u: pos[u]); kk = round(pos[h_] - pos[l_], 2); al = bk[l_]["yes_ask"]
                 if kk >= 0.01 and al and pos[h_] - cost - kk * (al + taker_fee(al)) >= WIN_MIN - 1e-9:
                     cur_lead_t = None
+                if cur_lead_t and LEAD_CHANGE_ONLY:
+                    if init_lead_t is None: init_lead_t = cur_lead_t; log(f"LEAD CHANGE ONLY: holding while {name[cur_lead_t]} leads; will load the other side if it takes the lead")
+                    if cur_lead_t == init_lead_t: cur_lead_t = None
                 if cur_lead_t:
                     lead_t = cur_lead_t; oth_t = [u for u in T if u != lead_t][0]; a_ = bk[lead_t]["yes_ask"]
                     if (pos[lead_t] <= pos[oth_t] + 1e-9 and a_ and 0.40 <= a_ <= LEAD_MAX_PX + 1e-9 and lead_buys < LEAD_MAX_BUYS - 1e-9
