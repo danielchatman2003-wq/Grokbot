@@ -298,6 +298,8 @@ def main():
     cur_lead_t = None
     import os as _os
     init_lead_t = None
+    if "--hold-leader" in sys.argv:   # locked game: the team leading when it was locked (we only load the other side)
+        _h = sys.argv[sys.argv.index("--hold-leader") + 1]; init_lead_t = next((u for u in T if u.endswith("-" + _h)), None)
     lead_buys = float(open(f"data/leadbuys_{EVENT}.txt").read() or 0) if _os.path.exists(f"data/leadbuys_{EVENT}.txt") else 0.0
     even_sure = start_even_sure
     clk, clk_move_t, clk_seen, clk_t, paused, start_t = None, time.time(), False, 0, False, time.time()
