@@ -47,6 +47,7 @@ MOM_ORDER_S = 45                          # an unfilled load bid is pulled after
 MOM_MAX_IMB = _arg("--mom-max-imb", 3)    # never hold more than this many extra on one side (risk cap)
 PROTECT = "--protect" in sys.argv          # keep more contracts on the current leader (buys the new leader after a comeback)
 LEAD_MIN = _arg("--lead-min", 0.55)
+BB_LEAD_PTS = _arg("--bb-lead-pts", 6)       # basketball: a team only counts as the leader once it is ahead by this many
 WIN_MIN = _arg("--win-min", 0.01)            # smallest guaranteed win worth locking
 LEAD_MAX_PX = _arg("--lead-max-px", 0.75)    # new math: only buy the +1 while the leader costs <= 75c
 LEAD_MAX_BUYS = _arg("--lead-max-buys", 2)   # ...and at most 2 extra contracts per game
@@ -395,6 +396,8 @@ def main():
                         if ap is None: ap, hp = dd.get("away_overall_score"), dd.get("home_overall_score")
                         if ap is not None and hp is not None and str(dd.get("status") or "") not in ("not_started", ""):
                             nl = sc_away_t if ap > hp else sc_home_t if hp > ap else "tie"
+                            if str(ms_.get("type", "")).startswith("basketball") and abs(float(ap) - float(hp)) < BB_LEAD_PTS:
+                                nl = "tie"      # basketball: a lead under 6 points flips every few possessions, treat as no leader
                             if nl != score_lead_t: log(f"SCORE LEADER: {'tied' if nl == 'tie' else name[nl]} ({ap}-{hp} away-home)")
                             score_lead_t = nl
                     except Exception:
