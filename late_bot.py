@@ -24,7 +24,26 @@ r = KalshiREST()
 def log(s): print(f"[late] {time.strftime('%H:%M:%S', time.gmtime())} {s}", flush=True)
 def fee(p): return math.ceil(100 * 0.07 * p * (1 - p) - 1e-9) / 100
 
+def balances():
+    return {y["exchange_index"]: float(y["balance"]) for y in r._get("/portfolio/balance", {})["balance_breakdown"]}
+
+def fund(xi, need):
+    """Cash is held per exchange: move what this order needs from the exchange with the most cash."""
+    bal = balances()
+    if bal.get(xi, 0) >= need: return
+    src = max((k for k in bal if k != xi), key=lambda k: bal[k])
+    amt = round(min(bal[src], need - bal.get(xi, 0) + 0.05), 2)
+    if amt <= 0: return
+    P = API_PREFIX + "/portfolio/intra_exchange_instance_transfer"
+    x = requests.post(REST_BASE + P, json={"client_transfer_id": str(uuid.uuid4()), "source": "event_contract", "destination": "event_contract",
+                      "amount": int(round(amt * 10000)), "source_exchange_shard": src, "destination_exchange_shard": xi},
+                      headers=signed_headers(r.key_id, r.key, "POST", P), timeout=10)
+    log(f"transfer ${amt:.2f} exchange {src} -> {xi}: http {x.status_code} {x.text[:80] if x.status_code >= 300 else ''}")
+
 def order(t, side, n, px, xi, tif="immediate_or_cancel", post=False):
+    if side == "bid":
+        try: fund(xi, n * px + 0.03)
+        except Exception as ex: log(f"fund error {str(ex)[:80]}")
     P = f"{API_PREFIX}/portfolio/events/orders"
     body = {"ticker": t, "client_order_id": str(uuid.uuid4()), "side": side, "count": f"{n:.2f}", "price": f"{px:.4f}",
             "time_in_force": tif, "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi}
@@ -33,6 +52,7 @@ def order(t, side, n, px, xi, tif="immediate_or_cancel", post=False):
     try: d = x.json()
     except Exception: d = {}
     d["_http"] = x.status_code
+    if x.status_code >= 300: log(f"order rejected http {x.status_code}: {x.text[:160]}")
     return d
 
 def cancel(oid, ticker=None):
