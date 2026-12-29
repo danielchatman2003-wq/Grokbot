@@ -59,7 +59,7 @@ def pick():
         evs = collections.defaultdict(list)
         for m in ms: evs[m["event_ticker"]].append(m)
         for e, v in evs.items():
-            if len(v) != 2 or e not in live or e in run or e.startswith(("KXE", "KXDARTS")): continue   # esports/darts swing too fast for a 2-leg pair
+            if len(v) != 2 or e not in live or e in run or e.startswith(("KXE", "KXDARTS", "KXT20", "KXWT20", "KXODI", "KXTEST", "KXIPL", "KXCRICKET", "KXBBL", "KXPSL", "KXCPL")): continue   # esports/darts swing too fast for a 2-leg pair
             if not in_play(e): continue                    # scheduled start passed but play hasn't begun
             b = [float(m.get("yes_bid_dollars") or 0) for m in v]; aa = [float(m.get("yes_ask_dollars") or 0) for m in v]
             vol = sum(float(m.get("volume_fp") or 0) for m in v)
