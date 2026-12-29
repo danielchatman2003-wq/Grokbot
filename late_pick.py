@@ -5,7 +5,8 @@ sys.argv = [sys.argv[0]]
 import load_pick as lp
 r = lp.r; a = lp.a
 MAX_WATCH, MIN_VOL = 6, 20000
-SKIP = ("KXE", "KXDARTS", "KXT20", "KXWT20", "KXODI", "KXWODI", "KXTEST", "KXIPL", "KXCRICKET", "KXBBL", "KXPSL", "KXCPL")
+SKIP = ("KXEFOOTBALL", "KXEBASKETBALL", "KXESOCCER", "KXEHOCKEY", "KXCS2", "KXDOTA2", "KXVALORANT", "KXLOL", "KXDARTS",   # esports, darts
+        "KXT20", "KXWT20", "KXODI", "KXWODI", "KXTEST", "KXIPL", "KXCRICKET", "KXBIGBASH", "KXPSL", "KXCPL")             # cricket
 
 def running():
     out = subprocess.run(["pgrep", "-af", "late_bot.py"], capture_output=True, text=True).stdout.split("\n")
