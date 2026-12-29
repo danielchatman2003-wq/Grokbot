@@ -113,11 +113,13 @@ while True:
 
         if RN1 and max(pos.values()) == 0:
             # ---- RN1 OPEN: both sides as a taker when the asks sum to <= PAIR_MAX
-            if live and all(ask.values()) and sum(ask.values()) <= PAIR_MAX + 1e-9 and len(open_events() - {EVENT}) < MAX_OPEN:
+            if (live and all(0.10 <= ask[t] <= 0.90 for t in T) and sum(ask.values()) <= PAIR_MAX + 1e-9
+                    and len(open_events() - {EVENT}) < MAX_OPEN):
                 log(f"PAIR OPEN: {name[T[0]]} {100*ask[T[0]]:.0f}c + {name[T[1]]} {100*ask[T[1]]:.0f}c = {100*sum(ask.values()):.0f}c, taking 1 each")
                 open_t = time.time()
-                for t in sorted(T, key=lambda u: -ask[u]):           # favourite first
+                for t in sorted(T, key=lambda u: -ask[u]):           # favourite first; no underdog unless the favourite filled
                     d = order(t, "bid", SIZE, ask[t], xi); log(f"  {name[t]} http {d['_http']} filled {d.get('fill_count')}")
+                    if float(d.get("fill_count") or 0) <= 0: break
                 time.sleep(2)
         elif RN1 and min(pos.values()) == 0 and max(pos.values()) > 0 and time.time() - open_t < 90:
             # ---- RN1 finish a half-filled open pair at up to PAIR_MAX
