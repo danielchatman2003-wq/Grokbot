@@ -1,5 +1,6 @@
 #!/bin/bash
 # 24/7: restart loading bots on every open position, then start new ones on live games (up to 4 at once).
+./run_feed.sh
 cd "$(dirname "$0")"
 EV=$(python3 -c "
 from kalshi_client import KalshiREST; r=KalshiREST()
