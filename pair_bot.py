@@ -396,6 +396,15 @@ def main():
                         if ap is None: ap, hp = dd.get("away_overall_score"), dd.get("home_overall_score")
                         if ap is not None and hp is not None and str(dd.get("status") or "") not in ("not_started", ""):
                             nl = sc_away_t if ap > hp else sc_home_t if hp > ap else "tie"
+                            if "tennis" in str(ms_.get("type", "")) and ap == hp:     # level on sets: up a break (2+ games) leads
+                                try:
+                                    g1 = [x["score"] for x in dd.get("competitor1_round_scores", []) if x.get("outcome") == "ongoing"]
+                                    g2 = [x["score"] for x in dd.get("competitor2_round_scores", []) if x.get("outcome") == "ongoing"]
+                                    if g1 and g2:
+                                        gh, ga = (g1[0], g2[0]) if dd.get("competitor1_is_home") else (g2[0], g1[0])
+                                        nl = sc_home_t if gh - ga >= 2 else sc_away_t if ga - gh >= 2 else "tie"
+                                except Exception:
+                                    pass
                             if str(ms_.get("type", "")).startswith("basketball") and abs(float(ap) - float(hp)) < BB_LEAD_PTS:
                                 nl = "tie"      # basketball: a lead under 6 points flips every few possessions, treat as no leader
                             if nl != score_lead_t: log(f"SCORE LEADER: {'tied' if nl == 'tie' else name[nl]} ({ap}-{hp} away-home)")
