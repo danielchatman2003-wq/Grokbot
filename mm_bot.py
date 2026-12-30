@@ -3,8 +3,8 @@
 Waits with a 1-contract bid on a team at least ROOM under its devigged sportsbook price (after Kalshi's maker fee, where the league
 has one), at Kalshi's best bid or 1c above it; in live games up to DEEP below the best bid, so both sides wait and the price comes to us. Both teams of a game can have a bid. The bid is pulled as soon as the odds move so the
 room is under KEEP, when too few books have fresh prices, or just before the game starts. After a fill, a
-SELL order waits on the same team at the best price that makes PROFIT or more after fees and is not under what the sportsbooks say it is
-worth. Once it is sold the bot starts over with a new bid, as often as it can, never holding more than 1 contract of a team. If it never sells, the contract is held to the end. If both teams were bought at once, the pair is held: its profit is certain.
+SELL order waits on the same team at the front of the line, but never under what the sportsbooks say it is worth after the fee. It follows
+the books down too, at a loss if needed (the user's choice), once really-checked prices agree; without odds it asks for cost + PROFIT. Once it is sold the bot starts over with a new bid, as often as it can, never holding more than 1 contract of a team. If it never sells, the contract is held to the end. If both teams were bought at once, the pair is held: its profit is certain.
 Before a real bid, w.checked() asks when the books were really read: 3+ books read in the last 20 s must give the same answer. That is good for
 CHECK_OK_S while the websocket shows no change; any change comes over the websocket within about a second and is acted on at once.
 Live games: Kalshi often moves before the sportsbooks, so we only bid when Kalshi's price has been steady for CALM_S, and pull if it drops 1c.
@@ -79,10 +79,11 @@ def price(v, P, bid, ask, mf, deep=0.0):
         if px < bid - deep - 1e-9 or px <= 0: return None  # too far below what others pay
     return px if px >= bid - deep - 1e-9 else None
 def sell_price(c, v, bid, ask, mf):
-    """where our sale waits: at the front, but never under cost + PROFIT after the fee, nor under what the books say it is worth (v, may be None)"""
+    """where our sale waits: at the front, but never under what the books say it is worth after the fee (v); without odds (None) not under cost + PROFIT"""
+    least = c + PROFIT if v is None else v
     if not 0 < bid < ask <= 1: return None
     px = round(max(ask - 0.01, bid + 0.01), 2)
-    while px < 0.995 and (px - mf * px * (1 - px) < c + PROFIT - 1e-9 or v is not None and px < v - 1e-9): px = round(px + 0.01, 2)
+    while px < 0.995 and px - mf * px * (1 - px) < least - 1e-9: px = round(px + 0.01, 2)
     return px if px < 0.995 else None
 
 class Bot:
@@ -179,6 +180,16 @@ class Bot:
     def sale(self, t, n, got, oid):
         F = self.F[t]; y = dict(at=stamp(time.time()), ticker=t, buy=F["at"], n=n, got=round(got, 4), order=oid); self.sold.setdefault(t, []).append(y); self.ids.add(oid); add(SALES, y)
         log(f"{'SOLD' if F['order'] else 'PAPER SALE'} {n:g} {F['team']} at {100*got/n:.1f}c after fee, bought for {100*float(F['cost'])/float(F['n']):.1f}c: {100*(got-n*float(F['cost'])/float(F['n'])):+.1f}c")
+    def worth(self, e, t, v, now):
+        """what really-checked books say, asked again when the websocket price has moved 1.5c or after CHECK_OK_S. None = could not check"""
+        k = self.ok.get("sell" + t)
+        if k and now - k[0] < CHECK_OK_S and abs(v - k[1]) < 0.015: return max(v, k[2])
+        if now < self.wait.get("sell" + t, 0): return None
+        self.wait["sell" + t] = now + 10; f = find(w.checked(SPORTS[self.G[e][0]]), {m["ticker"]: m["yes_sub_title"] or "" for m in self.G[e][1]})
+        if not f: return None
+        o.MAX_AGE, o.MIN_BOOKS = w.CHECK_AGE, BOOKS["live"]; z, _ = o.fair(f[0], f[1][t])
+        if z is None: return None
+        self.ok["sell" + t] = (now, v, z); return max(v, z)
     def sells(self, now, stop, look):
         """keep one sell order waiting for every team we hold"""
         for t, y in list(self.F.items()):
@@ -199,7 +210,9 @@ class Bot:
             pair = ot in self.F and self.open(ot); b, a = self.x.quote(t)[:2]; e = t.rsplit("-", 1)[0]; mf = self.mf[self.G[e][0]]; z = look(e, t)
             if q and "cut" in q: continue                                       # cancelled, not gone yet
             mine = q and abs(a - q["px"]) < 1e-9                                # we are (part of) the best ask: do not undercut ourselves
-            px = None if pair else sell_price(float(y["cost"]) / float(y["n"]), z and z[0], b, a if not mine else round(a + 0.01, 2), mf)
+            c = float(y["cost"]) / float(y["n"]); v = z and z[0]; a2 = a if not mine else round(a + 0.01, 2)
+            if real and not pair and v and (p := sell_price(c, v, b, a2, mf)) and p - mf * p * (1 - p) < c: v = self.worth(e, t, v, now)       # a loss: make sure first
+            px = None if pair else sell_price(c, v, b, a2, mf)
             if q and (px is None or abs(px - q["px"]) > 1e-9):
                 if real: q["cut"] = now; self.x.cancel(q["oid"], t, q["xi"]); continue
                 self.S.pop(t)
