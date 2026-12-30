@@ -2,7 +2,7 @@
 
 Waits with a 1-contract bid on a team at least ROOM under its devigged sportsbook price (after Kalshi's maker fee, where the league
 has one), at Kalshi's best bid or 1c above it; in live games up to DEEP below the best bid, so both sides wait and the price comes to us. Both teams of a game can have a bid. The bid is pulled as soon as the odds move so the
-room is under KEEP, when too few books have fresh prices, or just before the game starts. After a fill, a
+room is under KEEP, moved whenever the books' price moves our price by 1c, when too few books have fresh prices, or just before the game starts. After a fill, a
 SELL order waits on the same team at the front of the line, but never under what the sportsbooks say it is worth after the fee. It follows
 the books down too, at a loss if needed (the user's choice), once really-checked prices agree; without odds it asks for cost + PROFIT. Once it is sold the bot starts over with a new bid, as often as it can, never holding more than 1 contract of a team. If it never sells, the contract is held to the end. If both teams were bought at once, the pair is held: its profit is certain.
 Before a real bid, w.checked() asks when the books were really read: 3+ books read in the last 20 s must give the same answer. That is good for
@@ -24,7 +24,7 @@ import odds_live as o
 from odds_live import add, fee, find, log, rows
 from odds_scan import day, kalshi
 
-ROOM, KEEP, PROFIT, LAG, MARK_S = 0.02, 0.01, 0.01, 1.0, 600
+ROOM, KEEP, PROFIT, LAG, MARK_S = 0.02, 0.015, 0.01, 1.0, 600
 AGE, BOOKS = {"upcoming": 300, "live": 120}, {"upcoming": 3, "live": 3}   # websocket age = time since the price last changed
 CHECK_OK_S, DEEP = 120, 0.05
 MAX_REAL, LOSS_LIMIT, LIFE_S, SELL_LIFE_S, CALM_S = 4.00, 2.00, 45, 600, 10
@@ -269,7 +269,6 @@ class Bot:
                 if cur and abs(b - cur["px"]) < 1e-9: continue                  # we are part of the best bid already
                 full = self.risk(real) - (cur["px"] * cur["n"] if cur else 0) + b > (MAX_REAL if real else MAX_RISK) or real and self.result(True) <= -LOSS_LIMIT
                 deep = DEEP if stage == "live" else 0.0
-                if cur and not stop and b - deep - 1e-9 <= cur["px"] <= b + 1e-9 and KEEP <= v - cur["px"] - mf * cur["px"] * (1 - cur["px"]) <= ROOM + 0.015: continue     # still a good place to wait
                 px = None if stop or full else price(v, P, b, a, mf, deep)
                 if cur and (px is None or abs(px - cur["px"]) > 1e-9): self.pull(t, now); cur = self.Q.get(t)
                 if px is None or cur or not calm or self.open(t): continue
@@ -296,7 +295,7 @@ def main():
     x = Exchange()
     if o.REPORT: return report(x)
     feed = Feed(); feed.want(sorted(set(SPORTS.values()))); b = Bot(x, feed); b.refresh(); t_log = t_set = t_rec = 0
-    log(f"{'LIVE market making (real money on games in progress, max $%.0f, stop at -$%.0f; upcoming on paper)' % (MAX_REAL, LOSS_LIMIT) if o.LIVE else 'PAPER market making'}: bid {100*ROOM:.0f}c+ under the devigged price, pull under {100*KEEP:.0f}c, 1 contract a team, {len(b.G)} games listed")
+    log(f"{'LIVE market making (real money on games in progress, max $%.0f, stop at -$%.0f; upcoming on paper)' % (MAX_REAL, LOSS_LIMIT) if o.LIVE else 'PAPER market making'}: bid {100*ROOM:.0f}c+ under the devigged price, pull under {100*KEEP:.1f}c, 1 contract a team, {len(b.G)} games listed")
     time.sleep(8)
     while True:
         try:
