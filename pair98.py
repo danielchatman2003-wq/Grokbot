@@ -4,8 +4,8 @@
 1. Rest a bid on the favourite (at its best bid) in a live game.
 2. When it fills, rest a bid on the other side so both together cost the limit or less.
 3. Both filled -> hold to the end: every outcome pays $1.
-4. If the first side's price drops STOP (10c) below what we paid before the second side fills, sell it.
-   The price can jump past the stop on a goal or a big point, so that loss can be bigger than 10c.
+4. If the first side's price drops STOP (3c) below what we paid before the second side fills, sell it.
+   The price can jump past the stop on a goal or a big point, so that loss can be bigger than 3c plus the fee.
 One try per game, at most MAX_OPEN games with one side waiting. New games stop once results reach -LOSS_LIMIT,
 while data/pair98_stop exists, or when data/pair98_left (pairs still allowed, counted when the first side
 fills) is 0. Open games are still managed.
@@ -17,7 +17,7 @@ import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
 REPORT = "--report" in sys.argv
-PAIR_MAX, PAIR_MAX_FEE, STOP, SIZE = 0.99, 0.98, 0.10, 1.0
+PAIR_MAX, PAIR_MAX_FEE, STOP, SIZE = 0.99, 0.98, 0.03, 1.0
 MAX_OPEN, LOSS_LIMIT = 3, 1.50
 FAV_LO, FAV_HI, MAX_SPREAD = 0.50, 0.75, 0.02
 OPEN_WAIT_S = 180
@@ -135,6 +135,7 @@ class Bot:
         M = {m["ticker"]: m for m in x.markets(e)}
         if any(m["status"] not in ("active", "open") for m in M.values()): return self.settle(e, g, M)
         bid = {t: float(M[t].get("yes_bid_dollars") or 0) for t in (a, b)}; ask = {t: float(M[t].get("yes_ask_dollars") or 0) for t in (a, b)}
+        if g["stage"] == "pair": return
         q1, c1, f1 = self.totals(g["o1"])
         if g["stage"] == "open":
             stale = time.time() - g["t"] > OPEN_WAIT_S or not FAV_LO <= bid[a] <= FAV_HI or os.path.exists(STOPFILE)
@@ -148,7 +149,6 @@ class Bot:
                     self.G.pop(e); self.save(); log(f"{g['names']}: favourite did not fill, moving on"); return
             if q1 <= 0: return
             g["stage"], g["cur"] = "hedge", None; self.save(); open(LEFT, "w").write(str(max(0, pairs_left() - 1))); log(f"{g['names']}: bought {q1:g} {g['na']} at {100*c1/q1:.0f}c")
-        if g["stage"] == "pair": return
         q2, c2, f2 = self.totals(g["o2"]); s, sc, sf = self.totals(g["sells"]); need = round(q1 - s - q2, 2)
         if need <= .005: return self.done(e, g, q1, c1, f1, q2, c2, f2, s, sc, sf)
         avg = c1 / q1; target = cents(g.get("top", PAIR_MAX) - avg)
@@ -212,9 +212,9 @@ if __name__ == "__main__":
         R = results(); print(len(R), "finished,", sum(float(y["pnl"]) > 0 for y in R), "made money, total", f"{100*sum(float(y['pnl']) for y in R):+.1f}c")
         for g in (json.load(open(STATE)) if os.path.exists(STATE) else {}).values(): print(" ", g["stage"], g["names"], f"{100*g['px']:.0f}c")
         sys.exit()
-    bot = Bot(Exchange()); log(f"LIVE: pairs at {100*PAIR_MAX:.0f}c or less, {SIZE:g} a side, max {MAX_OPEN} waiting, loss limit ${LOSS_LIMIT:.2f}")
+    bot = Bot(Exchange()); log(f"LIVE: pairs at {100*PAIR_MAX:.0f}c or less, {SIZE:g} a side, max {MAX_OPEN} waiting, sell on a {100*STOP:.0f}c drop, loss limit ${LOSS_LIMIT:.2f}")
     threading.Thread(target=scan, args=(bot,), daemon=True).start()
     while True:
         try: bot.loop()
         except Exception as ex: log(f"error {str(ex)[:140]}")
-        time.sleep(3)
+        time.sleep(1 if any(g["stage"] in ("hedge", "stop") for g in bot.G.values()) else 3)       # faster while one side is waiting
