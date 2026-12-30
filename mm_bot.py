@@ -7,7 +7,8 @@ SELL order waits on the same team at the front of the line, but never under what
 the books down too, at a loss if needed (the user's choice), once really-checked prices agree; without odds it asks for cost + PROFIT. Once it is sold the bot starts over with a new bid, as often as it can, never holding more than 1 contract of a team. If it never sells, the contract is held to the end. If both teams were bought at once, the pair is held: its profit is certain.
 Before a real bid, w.checked() asks when the books were really read: 3+ books read in the last 20 s must give the same answer. That is good for
 CHECK_OK_S while the websocket shows no change; any change comes over the websocket within about a second and is acted on at once.
-Live games: Kalshi often moves before the sportsbooks, so we only bid when Kalshi's price has been steady for CALM_S, and pull if it drops 1c.
+Live games: Kalshi often moves before the sportsbooks, so we only bid when Kalshi's price has been steady (within 1c) for CALM_S, and pull if it drops 1c.
+Measured 12-30 on one football game: the books followed Kalshi by about 19 s (Bovada 17, DraftKings 30, FanDuel 37).
 Real bids: post-only, 1 contract, expire by themselves after LIFE_S (a crash can not leave one behind). Sales live SELL_LIFE_S to keep their place in line. Client order ids start with "mm-";
 recover() finds any fill or leftover bid from the account itself. Limits: MAX_REAL dollars in open bets + bids, no new bids after LOSS_LIMIT
 or while data/mm_stop exists.
@@ -27,7 +28,7 @@ from odds_scan import day, kalshi
 ROOM, KEEP, PROFIT, LAG, MARK_S = 0.02, 0.015, 0.01, 1.0, 600
 AGE, BOOKS = {"upcoming": 300, "live": 120}, {"upcoming": 3, "live": 3}   # websocket age = time since the price last changed
 CHECK_OK_S, DEEP = 120, 0.05
-MAX_REAL, LOSS_LIMIT, LIFE_S, SELL_LIFE_S, CALM_S = 4.00, 2.00, 45, 600, 10
+MAX_REAL, LOSS_LIMIT, LIFE_S, SELL_LIFE_S, CALM_S = 4.00, 2.00, 45, 600, 40
 AHEAD_S, STOP_S, FAIR_LO, FAIR_HI, MAX_RISK = 12 * 3600, 120, 0.12, 0.88, 10.0
 FILLS, SALES, MARKS, STOPFILE = "data/mm_fills.csv", "data/mm_sales.csv", "data/mm_marks.csv", "data/mm_stop"
 SPORTS = {k: s for k, s in o.SPORT if s != "tennis"}
@@ -261,9 +262,9 @@ class Bot:
                     if t in self.Q: self.pull(t, now)
                     continue
                 v, P = S[t]; b, a = self.x.quote(t)[:2]; cur = self.Q.get(t); mf = self.mf[self.G[e][0]]; real = o.LIVE and stage == "live"
-                H = self.mid[t] = [z for z in self.mid.get(t, []) if now - z[0] < 3 * CALM_S] + [(now, (a + b) / 2)]; calm = True
+                H = self.mid[t] = [z for z in self.mid.get(t, []) if now - z[0] <= CALM_S + 10] + [(now, (a + b) / 2)]; calm = True
                 if stage == "live":
-                    O = [z[1] for z in H if now - z[0] >= CALM_S]; calm = bool(O) and H[-1][1] >= max(O + [z[1] for z in H]) - 0.0051
+                    M = [z[1] for z in H]; calm = now - H[0][0] >= CALM_S and len(H) >= CALM_S / 7 and max(M) - min(M) <= 0.0101
                     if cur and H[-1][1] < cur["mid"] - 0.0099: self.pull(t, now); continue       # Kalshi dropped: the sportsbooks may follow
                 if self.open(t) or cur and "cut" in cur: continue
                 ck = self.ok.get(t) if real else None; low = min(v, ck[2] + v - ck[1]) if ck and now - ck[0] < CHECK_OK_S and abs(v - ck[1]) < 0.015 else v    # the checked books, moved along with the websocket
