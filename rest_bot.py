@@ -1,7 +1,7 @@
 """Waiting-order bot (RN1 style): in live games, wait to buy YES on BOTH teams of the who-wins market under the devigged sportsbooks. Never buys right away. --live = real money.
 
 Fair:   middle of BOOKS+ independent devigged books on the exact line, within AGREE of Kalshi's own live price (further apart = somebody is late: no orders).
-Orders: post-only, 1 contract a side, never above Kalshi's best bid, EDGE under fair after any maker fee, no book may say it is a bad price. Like RN1, the pair adds up to about 98-99c with fees.
+Orders: post-only, 1 contract a side, never above Kalshi's best bid, EDGE under fair after any maker fee, no book may be more than SLACK worse. Like RN1, the pair adds up to about 98-99c with fees.
         One team must win, so YES on both teams pays $1 together when the game ends. Only two-way games (no soccer: a draw loses both), no spreads or totals.
         In the code side "YES" = the first team, "NO" = the other team; both are bought as YES, each in its own market.
 Pull:   Kalshi moves more than 1c in CALM_S, the books or the stream go away or disagree -> both orders are cancelled within a fraction of a second.
@@ -23,7 +23,8 @@ from odds_live import add, log, rows
 LEAGUES = [(p, "GAME", s) for p, s in M.SPORTS] + [("KXAHL", "GAME", "icehockey_ahl"), ("KXNBL", "GAME", "basketball_nbl")]
 EDGE, AGREE, BOOKS, LOCK, LO, HI = 0.005, 0.04, 2, 0.01, 0.15, 0.85
 DROP, CRASH = 0.05, 0.10
-CALM_NEW, CALM_S, TTL, MAX_RISK, MAX_TIED, LOSS_LIMIT, BOOK_AGE = 30, 10, 90, 4.00, 8.00, 1.00, 45
+SLACK = 0.02      # the least friendly book may be this much worse than our price
+CALM_NEW, CALM_S, TTL, MAX_RISK, MAX_TIED, LOSS_LIMIT, BOOK_AGE = 12, 8, 90, 4.00, 8.00, 1.00, 45
 g.WS_AGE = BOOK_AGE
 FILLS, STOPFILE = "data/rest_pairs.csv", "data/rest_stop"
 down, stamp = g.down, g.stamp
@@ -176,8 +177,8 @@ class Bot:
         out = {}
         for s in ("YES", "NO"):
             p = min(bid[s], down(V[s][0] - EDGE - mf * bid[s] * (1 - bid[s]))); l = old and old.get(s)
-            if l and l["px"] <= bid[s] + 1e-9 and l["px"] >= p - 0.0101 and V[s][0] - l["px"] - mf * p * (1 - p) >= EDGE - 0.003 and V[s][1] - l["px"] >= 0: p = l["px"]      # small moves: keep our place in line
-            f = mf * p * (1 - p); out[s] = round(p, 2) if LO <= p <= HI and p >= bid[s] - 0.0201 and V[s][1] - p - f >= -1e-9 else None
+            if l and l["px"] <= bid[s] + 1e-9 and l["px"] >= p - 0.0101 and V[s][0] - l["px"] - mf * p * (1 - p) >= EDGE - 0.003 and V[s][1] - l["px"] >= -SLACK - 1e-9: p = l["px"]      # small moves: keep our place in line
+            f = mf * p * (1 - p); out[s] = round(p, 2) if LO <= p <= HI and p >= bid[s] - 0.0201 and V[s][1] - p - f >= -SLACK - 1e-9 else None
         if None in out.values() or sum(out.values()) + sum(mf * p * (1 - p) for p in out.values()) > 1 - LOCK + 1e-9: return none      # always both teams, always under $1
         return out
     def bad(self, sl, h, now):
