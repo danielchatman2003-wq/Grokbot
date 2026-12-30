@@ -4,3 +4,4 @@ cd "$(dirname "$0")"
 ./run_feed.sh
 ./run_pair98.sh
 ./run_rn1.sh
+timeout 40 python3 -W ignore odds_scan.py | tail -1   # paper only: DraftKings odds vs Kalshi
