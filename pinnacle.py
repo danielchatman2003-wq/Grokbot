@@ -1,11 +1,12 @@
 """Live Pinnacle prices from pinnodds.com (free key: 100 requests a day). Key file ~/.pinnodds/key, never committed."""
-import json, os, time
+import json, os, re, time
 import requests
 from odds_live import devig, find
 
 SPORT = {"tennis": 2, "basketball": 3, "icehockey": 4, "americanfootball": 5}
 MAX_AGE, DAILY, COUNT = 20, 95, "data/pinnacle_used.json"
 _seen = {}
+women = lambda s: bool(re.search(r"women|femin|wnba|wncaa|ncaawb|\(w\)|kobiet|damen|naisten", (s or "").lower()))     # league name, sport key or Kalshi series
 
 def used():
     try: d = json.load(open(COUNT))
@@ -31,7 +32,7 @@ def chance(sport, names, t):
     """(devigged chance of ticker t, age in seconds) or (None, reason). names = {ticker: Kalshi team name}, two of them"""
     G = games(sport)
     if G is None: return None, "no requests left or sport not covered"
-    f = find(G, names)
+    f = find([g for g in G if women(g["league"]) == (women(sport) or any(women(k.split("-")[0]) for k in names))], names)     # men and women of the same school often play the same day
     if not f: return None, "no open price"
     g, team = f; o = next(k for k in names if k != t); age = time.time() - g["at"]
     if age > MAX_AGE: return None, f"price {age:.0f}s old"
