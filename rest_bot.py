@@ -1,7 +1,7 @@
 """Waiting-order bot (RN1 style): in live games, wait to buy YES on BOTH teams of the who-wins market under the devigged sportsbooks. Never buys right away. --live = real money.
 
 Fair:   middle of BOOKS+ independent devigged books on the exact line, within AGREE of Kalshi's own live price (further apart = somebody is late: no orders).
-Orders: post-only, 1 contract a side, never above Kalshi's best bid, EDGE under fair after any maker fee, no book may say it is a bad price.
+Orders: post-only, 1 contract a side, never above Kalshi's best bid, EDGE under fair after any maker fee, no book may say it is a bad price. Like RN1, the pair adds up to about 98-99c with fees.
         One team must win, so YES on both teams pays $1 together when the game ends. Only two-way games (no soccer: a draw loses both), no spreads or totals.
         In the code side "YES" = the first team, "NO" = the other team; both are bought as YES, each in its own market.
 Pull:   Kalshi moves more than 1c in CALM_S, the books or the stream go away or disagree -> both orders are cancelled within a fraction of a second.
@@ -21,7 +21,7 @@ import pair98 as p98
 from odds_live import add, log, rows
 
 LEAGUES = [(p, "GAME", s) for p, s in M.SPORTS] + [("KXAHL", "GAME", "icehockey_ahl"), ("KXNBL", "GAME", "basketball_nbl")]
-EDGE, AGREE, BOOKS, LOCK, LO, HI = 0.015, 0.04, 2, 0.01, 0.15, 0.85
+EDGE, AGREE, BOOKS, LOCK, LO, HI = 0.005, 0.04, 2, 0.01, 0.15, 0.85
 DROP, CRASH = 0.05, 0.10
 CALM_NEW, CALM_S, TTL, MAX_RISK, MAX_TIED, LOSS_LIMIT, BOOK_AGE = 30, 10, 90, 4.00, 8.00, 1.00, 45
 g.WS_AGE = BOOK_AGE
@@ -176,8 +176,9 @@ class Bot:
         out = {}
         for s in ("YES", "NO"):
             p = min(bid[s], down(V[s][0] - EDGE - mf * bid[s] * (1 - bid[s]))); l = old and old.get(s)
-            if l and l["px"] <= bid[s] + 1e-9 and l["px"] >= p - 0.0101 and V[s][0] - l["px"] - mf * p * (1 - p) >= EDGE - 0.005 and V[s][1] - l["px"] >= 0: p = l["px"]      # small moves: keep our place in line
+            if l and l["px"] <= bid[s] + 1e-9 and l["px"] >= p - 0.0101 and V[s][0] - l["px"] - mf * p * (1 - p) >= EDGE - 0.003 and V[s][1] - l["px"] >= 0: p = l["px"]      # small moves: keep our place in line
             f = mf * p * (1 - p); out[s] = round(p, 2) if LO <= p <= HI and p >= bid[s] - 0.0201 and V[s][1] - p - f >= -1e-9 else None
+        if None in out.values() or sum(out.values()) + sum(mf * p * (1 - p) for p in out.values()) > 1 - LOCK + 1e-9: return none      # always both teams, always under $1
         return out
     def bad(self, sl, h, now):
         """is our lone contract worth clearly less than we paid?"""
@@ -289,7 +290,7 @@ if __name__ == "__main__":
     b = Bot(Exchange(), g.Feed(), g.Prices()); b.start()
     def bye(*a): log("stopping: cancelling all our orders"); b.stop(); os._exit(0)
     signal.signal(signal.SIGTERM, bye); signal.signal(signal.SIGINT, bye)
-    log(f"LIVE waiting-order bot: 1 contract a side, {100*EDGE:.1f}c under {BOOKS}+ books after fees, max ${MAX_RISK:.0f} open, no new orders at -${LOSS_LIMIT:.0f}, {len(LEAGUES)} leagues")
+    log(f"LIVE waiting-order bot: 1 contract a side, pairs up to {100*(1-LOCK):.0f}c with fees, {100*EDGE:.1f}c under {BOOKS}+ books a side, max ${MAX_RISK:.0f} open, no new orders at -${LOSS_LIMIT:.0f}, {len(LEAGUES)} leagues")
     b.feed.want([s for _, _, s in LEAGUES]); threading.Thread(target=b.px.run, daemon=True).start()
     def every(secs, f, *a):
         def loop():
