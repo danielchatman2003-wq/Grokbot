@@ -30,7 +30,6 @@ game = lambda t: t.split("-")[1]
 
 class Exchange(g.Exchange):
     def rest(self, t, side, px, n, xi):
-        if not self.fund(xi, px * n + 0.03): return None
         body = {"ticker": t, "client_order_id": "rst-" + str(uuid.uuid4()), "side": "bid" if side == "YES" else "ask", "count": f"{n:.2f}", "price": f"{px if side == 'YES' else 1 - px:.4f}",
                 "time_in_force": "good_till_canceled", "post_only": True, "expiration_time": int(time.time()) + TTL, "cancel_order_on_pause": True, "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi}
         try: st, d = self.send("POST", "/portfolio/events/orders", body)
@@ -38,6 +37,11 @@ class Exchange(g.Exchange):
             log(f"  order reply lost ({str(ex)[:60]}), looking it up"); time.sleep(2)
             return next((z["order_id"] for z in self.r._get("/portfolio/orders", {"ticker": t, "limit": 50}).get("orders", []) if z.get("client_order_id") == body["client_order_id"]), None)
         return d.get("order_id") if st < 300 else None
+    def pockets(self, used):
+        """keep some cash ready in each exchange pocket the live games use (Kalshi's balance call takes ~2 s: never while an order waits)"""
+        B = {y["exchange_index"]: float(y["balance"]) for y in self.r._get("/portfolio/balance", {})["balance_breakdown"]}
+        for xi in used:
+            if B.get(xi, 0) < 1.5: self.fund(xi, 2.5)
     def resting(self):
         """({our order: contracts filled}, [(ticker, exchange) of ours], games where someone else on this account has orders)"""
         Z = self.r._get("/portfolio/orders", {"status": "resting", "limit": 200}).get("orders", []); ours = lambda z: (z.get("client_order_id") or "").startswith("rst-")
@@ -71,7 +75,7 @@ class Slot:
 
 class Bot:
     def __init__(self, x, feed, px, pool=None):
-        self.x, self.feed, self.px, self.pool = x, feed, px, pool or ThreadPoolExecutor(8)
+        self.x, self.feed, self.px, self.pool = x, feed, px, pool or ThreadPoolExecutor(12)
         self.link, self.S, self.K, self.skip, self.busy, self.sure = {}, {}, collections.defaultdict(collections.deque), {}, set(), False
         self.pnl, self.H = ledger(); self.lock = threading.RLock(); self.placed = 0
     def start(self):
@@ -155,22 +159,25 @@ class Bot:
     def close(self, sl, side):
         """book whatever this order did; forget it once it is gone"""
         l = sl.leg[side]
-        if not l: return
+        if not l or not l["oid"]: return
         on, n, d, f = self.x.info(l["oid"], side)
         with self.lock:
             if n - l["seen"][0] > 0.005: k, c = n - l["seen"][0], d + f - l["seen"][1]; l["seen"] = (n, d + f); sl.idle = time.time(); self.book(sl.t, side, l["oid"], k, c, sl.what)
             if not on and sl.leg[side] is l: sl.leg[side] = None
     def pull(self, sl, side):
         l = sl.leg[side]
-        if not l or l.get("dying", 0) > time.time() - 1: return
-        l["dying"] = time.time(); self.x.cancel(l["oid"], sl.t, sl.xi); self.close(sl, side)
+        if not l or not l["oid"]: return
+        self.x.cancel(l["oid"], sl.t, sl.xi); self.close(sl, side)
     def put(self, sl, side, px, n):
-        oid = self.x.rest(sl.t, side, px, n, sl.xi); self.placed += bool(oid)
-        if oid: sl.leg[side] = dict(oid=oid, px=px, n=n, seen=(0.0, 0.0), at=time.time())
-        else: sl.wait = time.time() + 5
+        """send the order; if things changed while it was on its way, the next step() takes it out again"""
+        oid = None
+        try: oid = self.x.rest(sl.t, side, px, n, sl.xi)
+        finally:
+            if oid: sl.leg[side].update(oid=oid, at=time.time()); self.placed += 1
+            else: sl.leg[side] = None; sl.wait = time.time() + 5
     def safe(self, f, *a):
         try: f(*a)
-        except Exception as ex: log(f"error {f.__name__} {type(ex).__name__} {str(ex)[:120]}")
+        except Exception as ex: log(f"error {getattr(f, '__name__', f)} {type(ex).__name__} {str(ex)[:120]}")
     def step(self, now):
         """bring every waiting order in line with what we want right now: cancels first, then new orders"""
         J = []; N = []
@@ -181,21 +188,24 @@ class Bot:
             if h: w[h[0]] = None
             elif not ok or game(t) in self.busy: w = {"YES": None, "NO": None}
             for s in ("YES", "NO"):
-                l, p = sl.leg[s], w[s]; n = h[1] if h else 1.0
+                l, p = sl.leg[s], w[s]
+                if l and (not l["oid"] or l.get("dying", 0) > now - 1): continue      # on its way in or out
+                n = h[1] if h else 1.0
                 if l and (p is None or abs(l["px"] - p) > 0.004 or abs(l["n"] - l["seen"][0] - n) > 0.005): J.append((sl, s))
                 elif not l and p is not None and now >= getattr(sl, "wait", 0) and not (h and s == h[0]): N.append((sl, s, p, n, bool(h)))
             if any(sl.leg.values()) or h: sl.idle = max(sl.idle, now)
             elif now - sl.idle > 20: self.S.pop(t); self.skip[game(t)] = now + 10
-        list(self.pool.map(lambda j: self.safe(self.pull, *j), J)); moved = {(j[0].t) for j in J}
+        for sl, s in J: sl.leg[s]["dying"] = now; self.pool.submit(self.safe, self.pull, sl, s)
+        moved = {j[0].t for j in J}
         for sl, s, p, n, held in N:
-            if sl.t in moved or (sl.t in self.H) != held: continue          # something filled meanwhile: look again first
-            self.safe(self.put, sl, s, p, n)
+            if sl.t in moved or (sl.t in self.H) != held or any(l and l.get("dying") for l in sl.leg.values()): continue      # something is moving: look again first
+            sl.leg[s] = dict(oid=None, px=p, n=n, seen=(0.0, 0.0), at=now); self.pool.submit(self.safe, self.put, sl, s, p, n)
     def sync(self):
         """what happened to our orders"""
         ids, _, _ = self.x.resting(); now = time.time()
         for sl in list(self.S.values()):
             for s, l in list(sl.leg.items()):
-                if l and now - l["at"] > 1.5 and (l["oid"] not in ids or ids[l["oid"]] - l["seen"][0] > 0.005): self.safe(self.close, sl, s)
+                if l and l["oid"] and now - l["at"] > 1.5 and (l["oid"] not in ids or ids[l["oid"]] - l["seen"][0] > 0.005): self.safe(self.close, sl, s)
     def choose(self, now):
         """start waiting in new games"""
         if not self.new_ok(): return
@@ -242,7 +252,8 @@ if __name__ == "__main__":
             while True: t0 = time.time(); b.safe(f, *a); time.sleep(max(0.2, secs - (time.time() - t0)))
         threading.Thread(target=loop, daemon=True).start()
     for z in LEAGUES: every(15, b.find, *z)
-    every(20, b.look_around); T = collections.defaultdict(float); T["say"] = time.time() - 60
+    every(20, b.look_around); every(30, lambda: b.x.pockets({m.get("exchange_index") or 0 for E in list(b.link.values()) for _, _, ms in E.values() for m in ms}))
+    T = collections.defaultdict(float); T["say"] = time.time() - 60
     def due(k, s, now): r = now - T[k] >= s; T[k] = now if r else T[k]; return r
     while True:
         now = time.time()
