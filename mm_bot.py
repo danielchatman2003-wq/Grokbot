@@ -114,17 +114,17 @@ class Bot:
             v, P = o.fair(f[0], f[1][m["ticker"]])
             if v is not None: out[m["ticker"]] = (v, P)
         return stage, out
-    def sure(self, e, t, v, px, args, now):
+    def sure(self, e, t, v, P0, px, args, now):
         """price for a real bid once really-checked book prices agree, or None"""
         k = self.ok.get(t)
-        if k and now - k[0] < CHECK_OK_S and abs(v - k[1]) < 0.015: return px
+        if k and now - k[0] < CHECK_OK_S and abs(v - k[1]) < 0.015: return price(min(v, k[2] + v - k[1]), P0, *args)      # the websocket can read higher than the checked books: keep that gap
         if now < self.wait.get(t, 0): return None
         self.wait[t] = now + 30; f = find(w.checked(SPORTS[self.G[e][0]]), {m["ticker"]: m["yes_sub_title"] or "" for m in self.G[e][1]})
         if not f: return None
         o.MAX_AGE, o.MIN_BOOKS = w.CHECK_AGE, BOOKS["live"]; z, P = o.fair(f[0], f[1][t])
         p2 = price(z, P, *args) if z is not None else None
         if p2 is None: return None
-        self.wait.pop(t); self.ok[t] = (now, v, p2); return min(px, p2)
+        self.wait.pop(t); self.ok[t] = (now, v, z); return min(px, p2)
     def load(self):
         """F = newest buy per team, sold = its sales, past = [(buy, result)] of finished round trips, ids = every order already in the files"""
         self.F, self.sold, self.past = {}, {}, []; Z = rows(SALES); self.ids = {y["order"] for y in rows(FILLS) + Z}
@@ -266,13 +266,14 @@ class Bot:
                     O = [z[1] for z in H if now - z[0] >= CALM_S]; calm = bool(O) and H[-1][1] >= max(O + [z[1] for z in H]) - 0.0051
                     if cur and H[-1][1] < cur["mid"] - 0.0099: self.pull(t, now); continue       # Kalshi dropped: the sportsbooks may follow
                 if self.open(t) or cur and "cut" in cur: continue
-                if cur and abs(b - cur["px"]) < 1e-9: continue                  # we are part of the best bid already
+                k = self.ok.get(t) if real else None; low = min(v, k[2] + v - k[1]) if k and now - k[0] < CHECK_OK_S and abs(v - k[1]) < 0.015 else v    # the checked books, moved along with the websocket
+                if cur and abs(b - cur["px"]) < 1e-9 and low - b - mf * b * (1 - b) >= KEEP: continue        # we are part of the best bid already
                 full = self.risk(real) - (cur["px"] * cur["n"] if cur else 0) + b > (MAX_REAL if real else MAX_RISK) or real and self.result(True) <= -LOSS_LIMIT
                 deep = DEEP if stage == "live" else 0.0
-                px = None if stop or full else price(v, P, b, a, mf, deep)
+                px = None if stop or full else price(low, P, b, a, mf, deep)
                 if cur and (px is None or abs(px - cur["px"]) > 1e-9): self.pull(t, now); cur = self.Q.get(t)
                 if px is None or cur or not calm or self.open(t): continue
-                if real: px = self.sure(e, t, v, px, (b, a, mf, deep), now)
+                if real: px = self.sure(e, t, v, P, px, (b, a, mf, deep), now)
                 if px is None: continue
                 n = 1.0; xi = m.get("exchange_index") or 0; oid = self.x.bid(t, n, px, xi) if real else ""
                 if oid is None: continue                                        # rejected: the price moved, look again soon
