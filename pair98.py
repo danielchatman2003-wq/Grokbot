@@ -85,6 +85,10 @@ def pairs_left():
     try: return int(open(LEFT).read())
     except (OSError, ValueError): return 0
 
+def use_one():
+    n = max(0, pairs_left() - 1)                 # read first: opening the file for writing empties it
+    with open(LEFT, "w") as f: f.write(str(n))
+
 def results():
     return [x for x in csv.DictReader(open(CSV))] if os.path.exists(CSV) else []
 
@@ -148,7 +152,7 @@ class Bot:
                         if oid: g["o1"].append(oid); g["cur"], g["px"] = oid, bid[a]; self.save(); return
                     self.G.pop(e); self.save(); log(f"{g['names']}: favourite did not fill, moving on"); return
             if q1 <= 0: return
-            g["stage"], g["cur"] = "hedge", None; self.save(); open(LEFT, "w").write(str(max(0, pairs_left() - 1))); log(f"{g['names']}: bought {q1:g} {g['na']} at {100*c1/q1:.0f}c")
+            g["stage"], g["cur"] = "hedge", None; self.save(); use_one(); log(f"{g['names']}: bought {q1:g} {g['na']} at {100*c1/q1:.0f}c")
         q2, c2, f2 = self.totals(g["o2"]); s, sc, sf = self.totals(g["sells"]); need = round(q1 - s - q2, 2)
         if need <= .005: return self.done(e, g, q1, c1, f1, q2, c2, f2, s, sc, sf)
         avg = c1 / q1; target = cents(g.get("top", PAIR_MAX) - avg)
