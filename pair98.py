@@ -123,7 +123,7 @@ class Bot:
         nm = {m["ticker"]: m.get("yes_sub_title") or m["ticker"] for m in M}; xi = M[0].get("exchange_index", 0)
         top = PAIR_MAX_FEE if self.x.maker_fee(e) else PAIR_MAX
         oid = self.x.order(a, "bid", SIZE, q[a][0], xi, True)
-        if not oid: return
+        if not oid: self.used.discard(e); return      # rejected (the price moved): that is not a try, look again soon
         self.G[e] = dict(stage="open", top=top, a=a, b=b, na=nm[a], nb=nm[b], names=f"{nm[a]} / {nm[b]}", xi=xi, px=q[a][0], o1=[oid], o2=[], sells=[], cur=oid, t=time.time())
         self.save(); log(f"{nm[a]} / {nm[b]}: waiting bid on favourite {nm[a]} at {100*q[a][0]:.0f}c")
 
