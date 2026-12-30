@@ -20,7 +20,7 @@ MAX_OPEN, LOSS_LIMIT = 3, 1.50
 FAV_LO, FAV_HI, MAX_SPREAD = 0.50, 0.75, 0.02
 OPEN_WAIT_S = 180
 STATE, CSV, STOPFILE = "data/pair98_state.json", "data/pair98.csv", "data/pair98_stop"
-LIVE_ST = ("inprogress", "in_progress", "live")
+LIVE_ST = ("inprogress", "in_progress", "live", "started")       # tennis says "started"
 
 def log(s): print(time.strftime("%m-%d %H:%M:%S ", time.gmtime()) + s, flush=True)
 def cents(x): return math.floor(100 * x + 1e-6) / 100
