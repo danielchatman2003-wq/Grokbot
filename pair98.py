@@ -6,7 +6,8 @@
 4. If the first side's price drops STOP (10c) below what we paid before the second side fills, sell it.
    The price can jump past the stop on a goal or a big point, so that loss can be bigger than 10c.
 One try per game, at most MAX_OPEN games with one side waiting. New games stop once results reach -LOSS_LIMIT,
-or while data/pair98_stop exists (open games are still managed).
+while data/pair98_stop exists, or when data/pair98_left (pairs still allowed, counted when the first side
+fills) is 0. Open games are still managed.
 usage: python3 pair98.py            run live
        python3 pair98.py --report   results so far
 """
@@ -20,6 +21,7 @@ MAX_OPEN, LOSS_LIMIT = 3, 1.50
 FAV_LO, FAV_HI, MAX_SPREAD = 0.50, 0.75, 0.02
 OPEN_WAIT_S = 180
 STATE, CSV, STOPFILE = "data/pair98_state.json", "data/pair98.csv", "data/pair98_stop"
+LEFT = "data/pair98_left"          # how many more pairs the user has allowed (missing = 0)
 LIVE_ST = ("inprogress", "in_progress", "live", "started")       # tennis says "started"
 
 def log(s): print(time.strftime("%m-%d %H:%M:%S ", time.gmtime()) + s, flush=True)
@@ -76,6 +78,10 @@ class Exchange:
             d = self.r._get(f"/live_data/milestone/{m['id']}", {}).get("live_data", {}).get("details", {})
             if str(d.get("status") or "").lower() in LIVE_ST: return True
         return False
+
+def pairs_left():
+    try: return int(open(LEFT).read())
+    except (OSError, ValueError): return 0
 
 def results():
     return [x for x in csv.DictReader(open(CSV))] if os.path.exists(CSV) else []
@@ -138,7 +144,7 @@ class Bot:
                         if oid: g["o1"].append(oid); g["cur"], g["px"] = oid, bid[a]; self.save(); return
                     self.G.pop(e); self.save(); log(f"{g['names']}: favourite did not fill, moving on"); return
             if q1 <= 0: return
-            g["stage"], g["cur"] = "hedge", None; self.save(); log(f"{g['names']}: bought {q1:g} {g['na']} at {100*c1/q1:.0f}c")
+            g["stage"], g["cur"] = "hedge", None; self.save(); open(LEFT, "w").write(str(max(0, pairs_left() - 1))); log(f"{g['names']}: bought {q1:g} {g['na']} at {100*c1/q1:.0f}c")
         if g["stage"] == "pair": return
         q2, c2, f2 = self.totals(g["o2"]); s, sc, sf = self.totals(g["sells"]); need = round(q1 - s - q2, 2)
         if need <= .005: return self.done(e, g, q1, c1, f1, q2, c2, f2, s, sc, sf)
@@ -176,13 +182,13 @@ class Bot:
             try: self.step(e, self.G[e])
             except Exception as ex: log(f"error {e}: {str(ex)[:140]}")
         waiting = sum(g["stage"] != "pair" for g in self.G.values()); pnl = sum(float(y["pnl"]) for y in results())
-        block = "stop file" if os.path.exists(STOPFILE) else "loss limit" if pnl <= -LOSS_LIMIT else ""
+        block = "stop file" if os.path.exists(STOPFILE) else "loss limit" if pnl <= -LOSS_LIMIT else "no more pairs allowed" if pairs_left() <= 0 else ""
         msg = f"{len(self.G)} games open, {waiting} waiting on a side, result {100*pnl:+.1f}c" + (f", no new games: {block}" if block else "")
         if msg != self.said: self.said = msg; log(msg)
         if time.time() - self.look < 12: return
         self.look = time.time()
         for e in list(self.cands):
-            if block or waiting >= MAX_OPEN: break
+            if block or waiting >= MAX_OPEN or sum(g["stage"] == "open" for g in self.G.values()) >= pairs_left(): break
             if e in self.used: continue
             try: self.try_open(e)
             except Exception as ex: log(f"error opening {e}: {str(ex)[:140]}")
