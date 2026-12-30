@@ -1,7 +1,7 @@
 """Market making with sportsbook odds. Paper by default. With --live, games IN PROGRESS use real money; upcoming games always stay on paper.
 
 Waits with a 1-contract bid on a team at least ROOM under its devigged sportsbook price (after Kalshi's maker fee, where the league
-has one), at Kalshi's best bid or 1c above it. Both teams of a game can have a bid. The bid is pulled as soon as the odds move so the
+has one), at Kalshi's best bid or 1c above it; in live games up to DEEP below the best bid, so both sides wait and the price comes to us. Both teams of a game can have a bid. The bid is pulled as soon as the odds move so the
 room is under KEEP, when too few books have fresh prices, or just before the game starts. After a fill, the other team is
 bid only at a price that locks a profit; otherwise the contract is held to the end.
 Before a real bid, w.checked() asks when the books were really read: 3+ books read in the last 20 s must give the same answer. That is good for
@@ -25,7 +25,7 @@ from odds_scan import day, kalshi
 
 ROOM, KEEP, LOCK, LAG, MARK_S = 0.02, 0.01, 0.01, 1.0, 600
 AGE, BOOKS = {"upcoming": 300, "live": 120}, {"upcoming": 3, "live": 3}   # websocket age = time since the price last changed
-CHECK_OK_S = 180
+CHECK_OK_S, DEEP = 120, 0.03
 MAX_REAL, LOSS_LIMIT, LIFE_S, CALM_S = 4.00, 2.00, 45, 10
 AHEAD_S, STOP_S, FAIR_LO, FAIR_HI, MAX_RISK = 12 * 3600, 120, 0.12, 0.88, 10.0
 FILLS, MARKS, STOPFILE = "data/mm_fills.csv", "data/mm_marks.csv", "data/mm_stop"
@@ -68,7 +68,7 @@ class Feed(w.Feed):
                     "outcomes": [{"name": h, "price": b[h][0]}, {"name": a, "price": b[a][0]}]}]} for k, b in v["books"].items() if h in b and a in b]}))
         return out
 
-def price(v, P, bid, ask, mf, cost_other=None):
+def price(v, P, bid, ask, mf, cost_other=None, deep=0.0):
     """our bid, or None. v = devigged chance, P = [(book, chance)], mf = maker fee rate, cost_other = what the other team cost if we hold it"""
     if not 0 < bid < ask < 1: return None
     room = 0.0 if cost_other is not None else ROOM
@@ -77,8 +77,8 @@ def price(v, P, bid, ask, mf, cost_other=None):
     px = round(min(bid + 0.01, ask - 0.01), 2)
     while px + mf * px * (1 - px) > top + 1e-9 or px > min(p for _, p in P) + 1e-9:
         px = round(px - 0.01, 2)
-        if px < bid - 1e-9 or px <= 0: return None         # someone else already pays more than we want to
-    return px if px >= bid - 1e-9 else None
+        if px < bid - deep - 1e-9 or px <= 0: return None  # too far below what others pay
+    return px if px >= bid - deep - 1e-9 else None
 
 class Bot:
     def __init__(self, x, feed):
@@ -111,7 +111,7 @@ class Bot:
     def sure(self, e, t, v, px, args, now):
         """price for a real bid once really-checked book prices agree, or None"""
         k = self.ok.get(t)
-        if k and now - k[0] < CHECK_OK_S and abs(v - k[1]) < 0.005 and px <= k[2] + 1e-9: return px
+        if k and now - k[0] < CHECK_OK_S and abs(v - k[1]) < 0.015: return px
         if now < self.wait.get(t, 0): return None
         self.wait[t] = now + 30; f = find(w.checked(SPORTS[self.G[e][0]]), {m["ticker"]: m["yes_sub_title"] or "" for m in self.G[e][1]})
         if not f: return None
@@ -198,10 +198,12 @@ class Bot:
                 if t in self.F or cur and "cut" in cur: continue
                 if cur and abs(b - cur["px"]) < 1e-9: continue                  # we are part of the best bid already
                 full = not hold and self.risk(real) - (cur["px"] * cur["n"] if cur else 0) + b > (MAX_REAL if real else MAX_RISK) or real and not hold and self.result(True) <= -LOSS_LIMIT
-                px = None if stop or full or hold and bool(hold["order"]) != real else price(v, P, b, a, mf, float(hold["cost"]) / float(hold["n"]) if hold else None)
+                deep = DEEP if stage == "live" else 0.0
+                if cur and not stop and b - deep - 1e-9 <= cur["px"] <= b + 1e-9 and not cur["lock"] and KEEP <= v - cur["px"] - mf * cur["px"] * (1 - cur["px"]) <= ROOM + 0.015: continue     # still a good place to wait
+                px = None if stop or full or hold and bool(hold["order"]) != real else price(v, P, b, a, mf, float(hold["cost"]) / float(hold["n"]) if hold else None, deep)
                 if cur and (px is None or abs(px - cur["px"]) > 1e-9): self.pull(t, now); cur = self.Q.get(t)
                 if px is None or cur or not calm or t in self.F: continue
-                if real: px = self.sure(e, t, v, px, (b, a, mf, float(hold["cost"]) / float(hold["n"]) if hold else None), now)
+                if real: px = self.sure(e, t, v, px, (b, a, mf, float(hold["cost"]) / float(hold["n"]) if hold else None, deep), now)
                 if px is None: continue
                 n = float(hold["n"]) if hold else 1.0; xi = m.get("exchange_index") or 0; oid = self.x.bid(t, n, px, xi) if real else ""
                 if oid is None: continue                                        # rejected: the price moved, look again soon

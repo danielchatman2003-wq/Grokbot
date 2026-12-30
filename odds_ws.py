@@ -17,7 +17,7 @@ import pinnacle
 from odds_live import add, cheap, devig, fee, find, log, look, prob, rows
 
 SELL_EDGE, CONFIRM_S, GAME_GAP_S, WS_AGE = 0.01, 2.0, 2.0, 120
-CHECK_AGE, MIN_CHECKED, CHECK_GAP, BANK, PER_HOUR, SPENT = 20, 3, 8, 150, 40, "data/odds_checks.json"
+CHECK_AGE, MIN_CHECKED, CHECK_GAP, BANK, PER_HOUR, SPENT = 20, 3, 8, 350, 33, "data/odds_checks.json"
 o.MAX_AGE = WS_AGE
 SOLD = o.CSV.replace(".csv", "_sold.csv")
 
