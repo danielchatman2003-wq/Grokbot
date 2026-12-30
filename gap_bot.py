@@ -20,7 +20,7 @@ import odds_ws as w
 import requests
 from odds_live import add, fee, log, rows
 
-EDGE, FLOOR, BOOKS, CHECK_AGE, STEADY_S = 0.025, 0.01, 2, 20, 30
+EDGE, EDGE_FREE, FLOOR, BOOKS, CHECK_AGE, STEADY_S = 0.025, 0.02, 0.01, 2, 20, 30       # EDGE_FREE: leagues where a waiting sale pays no fee
 UNDER, PROFIT, STOP, WS_AGE, AGAIN_S, MAX_RISK, LOSS_LIMIT = 0.01, 0.01, 0.08, 90, 60, 4.00, 2.00
 BETS = "data/gap_live.csv" if o.LIVE else "data/gap_paper.csv"
 SALES, STOPFILE = BETS.replace(".csv", "_sold.csv"), "data/gap_stop"
@@ -61,6 +61,14 @@ class Exchange(o.Exchange):
         k = "yes_price_dollars" if side == "YES" else "no_price_dollars"
         return z["status"] == "resting", n, sum(float(f["count_fp"]) * float(f[k]) for f in F), sum(float(f.get("fee_cost") or 0) for f in F)
     def position(self, t): return self.r.position(t)
+    fees = {}
+    def sale_fee(self, t):
+        """what a waiting sale pays in this market: 0.0175 * p * (1-p), or nothing in some leagues. Unknown counts as charged"""
+        k = t.split("-")[0]
+        if k not in self.fees:
+            try: self.fees[k] = 0.0 if self.r._get("/series/" + k, {})["series"].get("fee_type") == "quadratic" else 0.0175
+            except Exception: return 0.0175
+        return self.fees[k]
 
 class Feed(w.Feed):
     """newest winner, spread and total price per live game and book"""
@@ -183,6 +191,7 @@ class Bot:
     def steady(self, t, now):
         L = self.K[t]; V = [p for s, p in L if now - s <= STEADY_S + 5]
         return bool(L) and now - L[0][0] >= STEADY_S and len(V) >= 4 and max(V) - min(V) <= 0.0101
+    def need(self, t): return EDGE if self.x.sale_fee(t) else EDGE_FREE
     # the check
     def checked(self, sp):
         """live games with prices really read from the books in the last CHECK_AGE seconds (3 credits, kept 8 s). None = no credits left"""
@@ -197,7 +206,7 @@ class Bot:
         tm = {k: f[1]["a" if v == names[0] else "b"] for k, v in team.items()}; P, yes, no = value(f[0], tm, m, side); c = a + fee(a)
         if len(P) < BOOKS: return f"only {len(P)} book(s) on this line"
         v = S.median(P.values())
-        if v - c < EDGE - 1e-9: return f"checked books say {100*v:.1f}c, {100*(v-c):+.1f}c after the fee"
+        if v - c < self.need(m["ticker"]) - 1e-9: return f"checked books say {100*v:.1f}c, {100*(v-c):+.1f}c after the fee"
         if min(P.values()) - c < FLOOR - 1e-9: return "one book disagrees"
         if no and no * 3 > yes + len(P): return f"{no} book(s) moved their line the other way"
         return v, P
@@ -215,7 +224,7 @@ class Bot:
                     for side, px in (("YES", a), ("NO", round(1 - b, 4))):
                         if not o.FAIR_LO <= px <= o.FAIR_HI or self.skip.get((m["ticker"], side), 0) > now: continue
                         P, yes, no = value(G[names], team, m, side); self.n["prices"] += len(P) > 0
-                        if P and (e := S.median(P.values()) - px - fee(px)) >= EDGE - 1e-9 and no <= yes + len(P): C.append((e, m, side, px))
+                        if P and (e := S.median(P.values()) - px - fee(px)) >= self.need(m["ticker"]) - 1e-9 and no <= yes + len(P): C.append((e, m, side, px))
                 for e, m, side, px in sorted(C, key=lambda z: -z[0])[:3]:
                     if not self.steady(m["ticker"], now): continue
                     if self.buy(k, sp, names, team, m, side, now): break
@@ -276,7 +285,7 @@ class Bot:
         v = self.fair(t, y)
         if v is None: v = float(y.get("last") or y["books"])
         y["last"] = v; least = c + PROFIT; p = least
-        for _ in range(2): p = least + 0.0175 * p * (1 - p)                  # room for the waiting-order fee
+        for _ in range(2): p = least + self.x.sale_fee(t) * p * (1 - p)                  # room for the waiting-order fee
         px = min(0.99, max(up(p), down(v - UNDER)))
         if 0 < b and px <= b: px = round(b + 0.01, 2)                        # already worth more: first in line above the best bid
         if y["oid"] and abs(px - y["px"]) < 0.005: return
@@ -295,7 +304,7 @@ if __name__ == "__main__":
     if not o.LIVE and not o.REPORT: sys.exit("paper mode only exists in the offline test; use --live or --report")
     b = Bot(Exchange(), Feed())
     if o.REPORT: report(b); sys.exit()
-    log(f"LIVE gap bot: {100*EDGE:.1f}c+ after the fee on {BOOKS}+ checked books, sell limit {100*UNDER:.0f}c under them, stop {100*STOP:.0f}c, max ${MAX_RISK:.0f} open, loss limit ${LOSS_LIMIT:.0f}")
+    log(f"LIVE gap bot: {100*EDGE:.1f}c+ after the fee ({100*EDGE_FREE:.1f}c+ where the sale is free) on {BOOKS}+ checked books, sell limit {100*UNDER:.0f}c under them, stop {100*STOP:.0f}c, max ${MAX_RISK:.0f} open, loss limit ${LOSS_LIMIT:.0f}")
     b.feed.want([s for _, s in M.SPORTS])
     def prices(z):
         while True:
