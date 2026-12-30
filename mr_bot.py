@@ -1,21 +1,18 @@
 """15-minute crypto MEAN REVERSION bot (BTC, ETH, SOL, XRP, DOGE). Paper by default; --live sends real orders.
 
-Two mean-reversion ideas run side by side, 1 contract each:
-  gap  The Kalshi price strays 15c+ below what the live coin price says it should be -> buy that side.
-         fair = Phi( ln(spot / start price) / (vol * sqrt(minutes left - 2/3)) )
-         spot = Coinbase, vol = stdev of the last 60 one-minute moves. One trade per market.
-         Two results are kept: held to settlement, and sold at the bid once the gap closes to 2c.
-  dip  A side drops 10c+ within 15 s -> buy it, sell at the bid 30 s later. One at a time per coin.
+Strategy: the COIN's price is compared with its own 4-hour average.
+  stretch = (coin price - 4-hour average) / 4-hour standard deviation
+  Stretched 3+ below the average -> buy YES (bet it comes back up). 3+ above -> buy NO.
+  Sell when the coin touches its average; otherwise hold to the end of the 15 minutes.
+  Checked once a minute, minutes 1-10 of each market. One bet per 15-minute window across ALL coins,
+  because the coins move together (five coins at once is really one bet made five times).
 
-Fills are pessimistic: after a signal the bot waits LATENCY seconds, reads the book again and pays that
-ask (and the 0.07*p*(1-p) taker fee each way, not rounded). Nothing in the first minute or last 2 minutes.
+Backtest, 14 Nov - 30 Dec 2026, all five coins, after taker fees: +1.4c a trade over 1,101 trades. That is
+not statistically different from zero and it was the best of 12 settings, so treat it as unproven.
+What does not work (2-5c lost per trade): buying a drop in the contract price itself, with timers, moving
+averages/bands, stops, or resting orders. The first live version did that on 2026-12-30 and lost 46c in 10 trades.
 
-Backtest, 14 Nov - 30 Dec 2026 (4,277 windows per coin), after fees:
-  dip loses 2-5c a trade. gap is about zero on BTC/ETH/SOL/XRP. DOGE gap made 6-17c a trade until about
-  12 Dec and about zero since. The user chose to run it live anyway on 2026-12-30.
-
-LIVE (--live): 1 contract per trade, one position per coin at a time, gap trades are sold when the gap
-closes. Results use the real fill prices and fees. LOSS_LIMIT is a hard cap on the total lost since the
+LIVE (--live): 1 contract per trade. Results use the real fill prices and fees. LOSS_LIMIT is a hard cap on the total lost since the
 start: a buy is refused if losing it, plus everything still open, would go past the limit.
 Create data/mr_stop to block new buys (open trades are still sold).
 
@@ -33,7 +30,7 @@ import sys
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 import requests
 import websockets
@@ -42,10 +39,9 @@ from kalshi_client import API_PREFIX, REST_BASE, KalshiREST, signed_headers
 
 COINS = {"KXBTC15M": "BTC-USD", "KXETH15M": "ETH-USD", "KXSOL15M": "SOL-USD",
          "KXXRP15M": "XRP-USD", "KXDOGE15M": "DOGE-USD"}
-GAP_IN, GAP_OUT = 0.15, 0.02
-DIP, DIP_S, DIP_HOLD_S = 0.10, 15, 30
+AVG_MIN, STRETCH = 240, 3.0
 MIN_PX, MAX_PX, MAX_SPREAD = 0.05, 0.95, 0.03
-FIRST_S, LAST_S = 840, 120            # trade only while 120 <= seconds left <= 840
+FIRST_S, LAST_S = 842, 298            # buy only in minutes 1-10 of the 15
 LATENCY = 1.0
 LIVE = "--live" in sys.argv
 LOSS_LIMIT, SHARD, FUND = 3.00, 2, 5.00     # dollars; crypto trades on exchange 2, which holds its own cash
@@ -129,17 +125,19 @@ class Coin(threading.Thread):
     lock = threading.Lock()
     open_trades = []
     capped_t = 0
+    windows = set()                                    # 15-minute windows already used
 
     def __init__(self, series):
         super().__init__(daemon=True)
         self.series, self.product, self.r = series, COINS[series], KalshiREST()
-        self.m, self.vol, self.vol_t, self.mids = None, None, 0, collections.deque()
-        self.done, self.status = set(), ""
+        self.m, self.vol, self.vol_t, self.closes, self.minute = None, None, 0, [], 0
+        self.status = ""
 
     def refresh_vol(self):
         cs = requests.get(f"https://api.exchange.coinbase.com/products/{self.product}/candles",
                           params={"granularity": 60}, timeout=8).json()
-        px = [c[4] for c in sorted(cs)[-61:]]
+        self.closes = [c[4] for c in sorted(cs) if c[0] + 60 <= time.time()]
+        px = self.closes[-61:]
         self.vol = statistics.pstdev([math.log(b / a) for a, b in zip(px, px[1:])])
         self.vol_t = time.time()
 
@@ -156,6 +154,15 @@ class Coin(threading.Thread):
             return None
         f = fair_yes(s[0], float(self.m["floor_strike"]), self.vol, left)
         return {"yes": f, "no": 1 - f}
+
+    def stretch(self):
+        """(coin price, its 4-hour average, how many standard deviations away it is)"""
+        s = spot.get(self.product)
+        if not s or time.time() - s[1] > 90 or len(self.closes) < AVG_MIN:
+            return None
+        w = self.closes[-(AVG_MIN - 1):] + [s[0]]
+        m, sd = statistics.fmean(w), statistics.pstdev(w)
+        return (s[0], m, (s[0] - m) / sd) if sd > 0 else None
 
     def buy_live(self, strat, side, f, ask):
         lim = round(min(ask + 0.02, 0.99), 2)
@@ -254,10 +261,7 @@ class Coin(threading.Thread):
             res = self.r._get(f"/markets/{t['ticker']}")["market"].get("result")
             if res in ("yes", "no"):
                 px = 1.0 if res == t["side"] else 0.0
-                self.finish(t, "gap_hold" if t["strat"] == "gap" and not LIVE else "gap_exit" if t["strat"] == "gap"
-                            else t["strat"], px, "settled", 0)
-                if t["strat"] == "gap" and not t["sold"] and not LIVE:       # the gap never closed, so it was held too
-                    self.finish(t, "gap_exit", px, "settled", 0)
+                self.finish(t, t["strat"], px, "settled", 0)
                 self.drop(t)
 
     def step(self):
@@ -268,7 +272,6 @@ class Coin(threading.Thread):
                                                       "limit": 10}).get("markets", [])
                   if m.get("floor_strike") is not None and iso(m["close_time"]) > now]
             self.m = min(ms, key=lambda m: m["close_time"]) if ms else None
-            self.mids.clear()
             if not self.m:
                 return time.sleep(3)
         if now - self.vol_t > 60:
@@ -277,47 +280,36 @@ class Coin(threading.Thread):
         if not b:
             return
         f = self.fair(left)
-        mine = [t for t in Coin.open_trades if t["ticker"] == self.m["ticker"]]
-        for t in mine:
-            bid = b[t["side"]][0]
-            if LIVE:
-                if t["strat"] == "dip" and now - t["t"] >= DIP_HOLD_S:
-                    self.sell_live(t, "dip", bid, "sold after 30s")
-                elif t["strat"] == "gap" and f and f[t["side"]] - bid <= GAP_OUT:
-                    self.sell_live(t, "gap_exit", bid, "gap closed")
-                continue
-            if t["strat"] == "dip" and now - t["t"] >= DIP_HOLD_S:
-                self.finish(t, "dip", bid, "sold after 30s", fee(bid))
-                self.drop(t)
-            elif t["strat"] == "gap" and not t["sold"] and f and f[t["side"]] - bid <= GAP_OUT:
-                self.finish(t, "gap_exit", bid, "gap closed", fee(bid))
-                t["sold"] = True
-                with Coin.lock:
-                    save_open()
-        mid = sum(b["yes"]) / 2
-        self.mids.append((now, mid))
-        while self.mids and self.mids[0][0] < now - DIP_S - 3:
-            self.mids.popleft()
-        self.status = (f"{self.series[2:-3]} {100*mid:.0f}c" + (f"/{100*f['yes']:.0f}c" if f else "/?"))
-        if not LAST_S <= left <= FIRST_S or b["yes"][1] - b["yes"][0] > MAX_SPREAD + 1e-9 or (LIVE and mine):
+        z = self.stretch()
+        self.status = f"{self.series[2:-3]} {100*sum(b['yes'])/2:.0f}c" + (f" {z[2]:+.1f}" if z else " ?")
+        if not z:
             return
-        if f and self.m["ticker"] not in self.done:
-            for side in ("yes", "no"):
-                ask = b[side][1]
-                if f[side] - ask >= GAP_IN and MIN_PX <= ask <= MAX_PX:
-                    self.done.add(self.m["ticker"])
-                    self.buy("gap", side, f[side], ask)
-                    return
-        old = [x for x in self.mids if now - x[0] >= DIP_S - 1]
-        if old and not any(t["strat"] == "dip" for t in mine):
-            move = mid - old[-1][1]
-            if abs(move) >= DIP - 1e-9:
-                side = "yes" if move < 0 else "no"
-                self.buy("dip", side, f[side] if f else None, b[side][1])
-                self.mids.clear()
+        for t in [t for t in Coin.open_trades if t["ticker"] == self.m["ticker"]]:
+            back = z[0] >= z[1] if t["side"] == "yes" else z[0] <= z[1]
+            if back and left > 60:                     # the coin is back at its average
+                bid = b[t["side"]][0]
+                if LIVE:
+                    self.sell_live(t, t["strat"], bid, "back at average")
+                else:
+                    self.finish(t, t["strat"], bid, "back at average", fee(bid))
+                    self.drop(t)
+        if int(now // 60) == self.minute:
+            return
+        self.minute = int(now // 60)
+        if not LAST_S <= left <= FIRST_S or abs(z[2]) < STRETCH or b["yes"][1] - b["yes"][0] > MAX_SPREAD + 1e-9:
+            return
+        side = "yes" if z[2] < 0 else "no"
+        if not MIN_PX <= b[side][1] <= MAX_PX:
+            return
+        window = self.m["close_time"]
+        with Coin.lock:
+            if window in Coin.windows:
+                return
+            Coin.windows.add(window)
+        log(f"[{self.series}] coin at {z[0]:g} is {z[2]:+.1f} from its 4-hour average {z[1]:g} -> buy {side}")
+        self.buy("revert", side, f[side] if f else None, b[side][1])
 
     def run(self):
-        self.done = {t["ticker"] for t in Coin.open_trades if t["strat"] == "gap"} | past_gap_tickers()
         while True:
             t0 = time.time()
             try:
@@ -332,12 +324,6 @@ def save_open():
     tmp = OPEN + ".tmp"
     json.dump(Coin.open_trades, open(tmp, "w"))
     os.replace(tmp, OPEN)
-
-
-def past_gap_tickers():
-    if not os.path.exists(CSV):
-        return set()
-    return {r["ticker"] for r in csv.DictReader(open(CSV)) if r["strategy"].startswith("gap")}
 
 
 def report():
@@ -357,6 +343,7 @@ async def main():
     os.makedirs(DATA, exist_ok=True)
     if os.path.exists(OPEN):
         Coin.open_trades = json.load(open(OPEN))
+    Coin.windows = {datetime.fromtimestamp(t["close"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") for t in Coin.open_trades}
     if LIVE:
         fund(KalshiREST())
         log(f"LIVE: 1 contract a trade, loss limit ${LOSS_LIMIT:.2f}, result so far {realised():+.2f}")
@@ -367,7 +354,7 @@ async def main():
         c.start()
     while not feed.done():
         await asyncio.sleep(60)
-        log("price/fair:", " | ".join(c.status for c in coins), f"| open {len(Coin.open_trades)}"
+        log("price, stretch:", " | ".join(c.status for c in coins), f"| open {len(Coin.open_trades)}"
             + (f" | live result {realised():+.2f}" if LIVE else ""))
 
 
