@@ -1,7 +1,8 @@
-"""98c pairs: buy both sides of a live two-way game for 98c or less in total, 1 contract a side. No loading.
+"""Buy both sides of a live two-way game for 99c or less in total, 1 contract a side. No loading.
+98c or less in leagues where waiting orders pay a fee (it would eat most of a 1c profit).
 
 1. Rest a bid on the favourite (at its best bid) in a live game.
-2. When it fills, rest a bid on the other side so both cost PAIR_MAX (98c) or less together.
+2. When it fills, rest a bid on the other side so both together cost the limit or less.
 3. Both filled -> hold to the end: every outcome pays $1.
 4. If the first side's price drops STOP (10c) below what we paid before the second side fills, sell it.
    The price can jump past the stop on a goal or a big point, so that loss can be bigger than 10c.
@@ -16,7 +17,7 @@ import requests
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, signed_headers
 
 REPORT = "--report" in sys.argv
-PAIR_MAX, STOP, SIZE = 0.98, 0.10, 1.0
+PAIR_MAX, PAIR_MAX_FEE, STOP, SIZE = 0.99, 0.98, 0.10, 1.0
 MAX_OPEN, LOSS_LIMIT = 3, 1.50
 FAV_LO, FAV_HI, MAX_SPREAD = 0.50, 0.75, 0.02
 OPEN_WAIT_S = 180
@@ -73,6 +74,7 @@ class Exchange:
             d = sum(float(f["count_fp"]) * float(f["yes_price_dollars"]) for f in F)
         return o["status"] == "resting", n, d, float(o["taker_fees_dollars"]) + float(o["maker_fees_dollars"])
     def markets(self, e): return self.r._get("/markets", {"event_ticker": e})["markets"]
+    def maker_fee(self, e): return self.r._get("/series/" + e.split("-")[0])["series"].get("fee_type") != "quadratic"
     def live(self, e):
         for m in self.r._get("/milestones", {"related_event_ticker": e, "limit": 5}).get("milestones", []):
             d = self.r._get(f"/live_data/milestone/{m['id']}", {}).get("live_data", {}).get("details", {})
@@ -115,9 +117,10 @@ class Bot:
         if not FAV_LO <= q[a][0] <= FAV_HI or any(v[1] - v[0] > MAX_SPREAD + 1e-9 or v[0] <= 0 for v in q.values()) or not self.x.live(e):
             self.used.discard(e); return
         nm = {m["ticker"]: m.get("yes_sub_title") or m["ticker"] for m in M}; xi = M[0].get("exchange_index", 0)
+        top = PAIR_MAX_FEE if self.x.maker_fee(e) else PAIR_MAX
         oid = self.x.order(a, "bid", SIZE, q[a][0], xi, True)
         if not oid: return
-        self.G[e] = dict(stage="open", a=a, b=b, na=nm[a], nb=nm[b], names=f"{nm[a]} / {nm[b]}", xi=xi, px=q[a][0], o1=[oid], o2=[], sells=[], cur=oid, t=time.time())
+        self.G[e] = dict(stage="open", top=top, a=a, b=b, na=nm[a], nb=nm[b], names=f"{nm[a]} / {nm[b]}", xi=xi, px=q[a][0], o1=[oid], o2=[], sells=[], cur=oid, t=time.time())
         self.save(); log(f"{nm[a]} / {nm[b]}: waiting bid on favourite {nm[a]} at {100*q[a][0]:.0f}c")
 
     def settle(self, e, g, M):
@@ -148,7 +151,7 @@ class Bot:
         if g["stage"] == "pair": return
         q2, c2, f2 = self.totals(g["o2"]); s, sc, sf = self.totals(g["sells"]); need = round(q1 - s - q2, 2)
         if need <= .005: return self.done(e, g, q1, c1, f1, q2, c2, f2, s, sc, sf)
-        avg = c1 / q1; target = cents(PAIR_MAX - avg)
+        avg = c1 / q1; target = cents(g.get("top", PAIR_MAX) - avg)
         if bid[a] <= avg - STOP + 1e-9 or g["stage"] == "stop":
             if g["cur"]:
                 if not self.pull(g, b): return
