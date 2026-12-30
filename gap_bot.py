@@ -7,7 +7,9 @@ Check: Kalshi must have been steady (within 1c) for STEADY_S, because books foll
        line, middle one EDGE and every one FLOOR above Kalshi's ask + fee, and the books that moved to another number must not point the other way.
 Buy:   1 contract, right away, never above the price that was checked.
 Sell:  limit order UNDER under the books' price, never under cost + PROFIT after fees; it moves when the books move.
-Out:   if Kalshi has fallen STOP under our cost and stays there (steady), sell right away. Otherwise hold to the end.
+Out:   when the books change against us: their price is at or under our cost, or most of them moved their number past our line. Prices really read
+       from the books must agree, then sell right away; if Kalshi pays over GIVE less than the books, the sell limit goes under the books instead.
+       Backstop: if Kalshi has fallen STOP under our cost and stays there (steady), sell right away. Otherwise hold to the end.
 Limits: one position per game, MAX_RISK in open bets, LOSS_LIMIT. data/gap_stop blocks new buys; open bets are still managed.
 usage: python3 gap_bot.py [--live] | --report [--live]
 """
@@ -21,7 +23,7 @@ import requests
 from odds_live import add, fee, log, rows
 
 EDGE, EDGE_FREE, FLOOR, BOOKS, CHECK_AGE, STEADY_S = 0.025, 0.02, 0.01, 2, 20, 30       # EDGE_FREE: leagues where a waiting sale pays no fee
-UNDER, PROFIT, STOP, WS_AGE, AGAIN_S, MAX_RISK, LOSS_LIMIT = 0.01, 0.01, 0.08, 90, 60, 4.00, 2.00
+GIVE, UNDER, PROFIT, STOP, WS_AGE, AGAIN_S, MAX_RISK, LOSS_LIMIT = 0.02, 0.01, 0.01, 0.08, 90, 60, 4.00, 2.00
 BETS = "data/gap_live.csv" if o.LIVE else "data/gap_paper.csv"
 SALES, STOPFILE = BETS.replace(".csv", "_sold.csv"), "data/gap_stop"
 up = lambda x: math.ceil(100 * x - 1e-6) / 100
@@ -250,11 +252,32 @@ class Bot:
         add(BETS, y); self.hold[t] = dict(y, oid=None, px=None); log(f"BOUGHT 1 {what} at {100*d:.0f}c + {100*f:.1f}c fee ({y['game']}), books say {100*v:.1f}c ({', '.join(P)})")
         self.manage(t, now); return True
     # the sale
-    def fair(self, t, y):
-        """books' price for our side now from the websocket, or None"""
+    def fair(self, t, y, G=None):
+        """(books' price for our side or None, True when most books moved their number past our line). G: checked games instead of the websocket"""
         for k, (names, team, ms) in self.link.get(y["sport"], {}).items():
-            m = next((m for m in ms if m["ticker"] == t), None); g = m and next((g for g in self.feed.games(y["sport"]) if (g["home_team"], g["away_team"]) == names), None)
-            if g: P, _, _ = value(g, team, m, y["side"]); return S.median(P.values()) if len(P) >= BOOKS else None
+            m = next((m for m in ms if m["ticker"] == t), None)
+            if not m: continue
+            if G is None: g, tm = next((g for g in self.feed.games(y["sport"]) if (g["home_team"], g["away_team"]) == names), None), team
+            else:
+                f = o.find(G, {"a": names[0], "b": names[1]}); g = f and f[0]; tm = f and {n: f[1]["a" if v == names[0] else "b"] for n, v in team.items()}
+            if not g: return None, False
+            P, yes, no = value(g, tm, m, y["side"]); return (S.median(P.values()) if len(P) >= BOOKS else None), no >= 2 and no > yes + len(P)
+        return None, False
+    def against(self, t, y, v, past, now):
+        """have the books really changed against us? -> their price for our side (None when they left our line), or False"""
+        c = float(y["cost"])
+        if not (past or v is not None and v <= c) or now < y.get("ask", 0): return False
+        G = self.checked(y["sport"]); y["ask"] = now + 8
+        if G is None: return (v, past)
+        v2, past2 = self.fair(t, y, G); return (v2, past2) if past2 or v2 is not None and v2 <= c else False
+    def now(self, t, y, b, why):
+        """sell at Kalshi's bid right away; True when sold"""
+        if y["oid"] and not self.pull(t, y): return True
+        y["oid"] = self.x.place(t, y["side"], False, b, int(y["xi"]), False)
+        if y["oid"]:
+            _, n, d, f = self.x.info(y["oid"], y["side"])
+            if n > 0: self.done(t, y, d, f, why); return True
+        y["oid"] = y["px"] = None; return False
     def done(self, t, y, d, f, why):
         add(SALES, dict(at=stamp(), bet=y["at"] + t, got=round(d - f, 4), why=why, order=y["oid"])); self.hold.pop(t); self.skip[t.split("-", 1)[1].rsplit("-", 1)[0]] = time.time() + AGAIN_S
         log(f"SOLD 1 {y['what']} at {100*d:.0f}c: {100*(d-f-float(y['cost'])):+.1f}c after fees ({why})")
@@ -275,18 +298,19 @@ class Bot:
             if n > 0: return self.done(t, y, d, f, "sell limit filled")
             if not on: y["oid"] = y["px"] = None
         if 0 < b < 1 and b <= c - STOP and now - dt.datetime.fromisoformat(y["at"] + "+00:00").timestamp() > STEADY_S and self.steady(t, now):
-            if y["oid"] and not self.pull(t, y): return
-            y["oid"] = self.x.place(t, s, False, b, int(y["xi"]), False)
-            if y["oid"]:
-                _, n, d, f = self.x.info(y["oid"], s)
-                if n > 0: return self.done(t, y, d, f, "stop")
-                y["oid"] = None
-            return
-        v = self.fair(t, y)
+            self.now(t, y, b, "stop"); return
+        v, past = self.fair(t, y); z = 0 < b < 1 and self.against(t, y, v, past, now); low = None
+        if z:
+            v = z[0]
+            if v is None or b >= v - GIVE - 1e-9:
+                if self.now(t, y, b, "the books changed"): return
+            low = v                                      # Kalshi fell further than the books: wait just under the books, at a loss if needed
+            y["low"] = now + 20
+        elif v is not None and v <= c and now < y.get("low", 0): low = v
         if v is None: v = float(y.get("last") or y["books"])
         y["last"] = v; least = c + PROFIT; p = least
         for _ in range(2): p = least + self.x.sale_fee(t) * p * (1 - p)                  # room for the waiting-order fee
-        px = min(0.99, max(up(p), down(v - UNDER)))
+        px = min(0.99, max(up(p), down(v - UNDER))) if low is None else max(0.01, down(low - UNDER))
         if 0 < b and px <= b: px = round(b + 0.01, 2)                        # already worth more: first in line above the best bid
         if y["oid"] and abs(px - y["px"]) < 0.005: return
         if not 0 < b < a or now < y.get("wait", 0) or y["oid"] and not self.pull(t, y): return
