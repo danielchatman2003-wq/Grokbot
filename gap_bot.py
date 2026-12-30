@@ -9,7 +9,8 @@ Buy:   1 contract, right away, never above the price that was checked.
 Sell:  limit order UNDER under the books' price, never under cost + PROFIT after fees; it moves when the books move.
 Out:   when the books change against us: their price is at or under our cost, or most of them moved their number past our line. Prices really read
        from the books must agree, then sell right away; if Kalshi pays over GIVE less than the books, the sell limit goes under the books instead.
-       Backstop: if Kalshi has fallen STOP under our cost and stays there (steady), sell right away. Otherwise hold to the end.
+       Backstop: if Kalshi has fallen STOP under our cost and stayed there for STEADY_S, sell right away. Otherwise hold to the end.
+Partial fills: every order is added up; the bet is only closed when the whole amount is gone, the rest stays managed.
 Limits: one position per game, MAX_RISK in open bets, LOSS_LIMIT. data/gap_stop blocks new buys; open bets are still managed.
 usage: python3 gap_bot.py [--live] | --report [--live]
 """
@@ -23,7 +24,7 @@ import requests
 from odds_live import add, fee, log, rows
 
 EDGE, EDGE_FREE, FLOOR, BOOKS, CHECK_AGE, STEADY_S = 0.025, 0.02, 0.01, 2, 20, 30       # EDGE_FREE: leagues where a waiting sale pays no fee
-GIVE, UNDER, PROFIT, STOP, WS_AGE, AGAIN_S, MAX_RISK, LOSS_LIMIT = 0.02, 0.01, 0.01, 0.08, 90, 60, 4.00, 2.00
+GIVE, SLIP, UNDER, PROFIT, STOP, WS_AGE, AGAIN_S, MAX_RISK, LOSS_LIMIT = 0.02, 0.02, 0.01, 0.01, 0.08, 90, 60, 4.00, 2.00
 BETS = "data/gap_live.csv" if o.LIVE else "data/gap_paper.csv"
 SALES, STOPFILE = BETS.replace(".csv", "_sold.csv"), "data/gap_stop"
 up = lambda x: math.ceil(100 * x - 1e-6) / 100
@@ -34,9 +35,9 @@ class Exchange(o.Exchange):
     """side = YES or NO, px = price of that side"""
     def book(self, t, side):
         b, a = self.quote(t); return (b, a) if side == "YES" else (round(1 - a, 4) if a else 0, round(1 - b, 4) if b else 0)
-    def place(self, t, side, buy, px, xi, rest):
+    def place(self, t, side, buy, px, xi, rest, n=1.0):
         if buy and not self.fund(xi, px + 0.03): return None
-        body = {"ticker": t, "client_order_id": ("gap-b-" if buy else "gap-s-") + str(uuid.uuid4()), "side": "bid" if (side == "YES") == buy else "ask", "count": "1.00",
+        body = {"ticker": t, "client_order_id": ("gap-b-" if buy else "gap-s-") + str(uuid.uuid4()), "side": "bid" if (side == "YES") == buy else "ask", "count": f"{n:.2f}",
                 "price": f"{px if side == 'YES' else 1 - px:.4f}", "time_in_force": "good_till_canceled" if rest else "immediate_or_cancel", "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi}
         if rest: body["post_only"] = True
         elif not buy: body["reduce_only"] = True
@@ -45,6 +46,9 @@ class Exchange(o.Exchange):
             log(f"  order reply lost ({str(ex)[:60]}), looking it up"); time.sleep(3)
             return next((z["order_id"] for z in self.mine(t) if z["client_order_id"] == body["client_order_id"]), None)
         return d.get("order_id") if st < 300 else None
+    def room(self, t, side):
+        """contracts for sale at our side's best ask"""
+        q = self.r.top_of_book(t); return q["no_bid_size"] if side == "YES" else q["yes_bid_size"]
     def mine(self, t): return [z for z in self.r._get("/portfolio/orders", {"ticker": t, "limit": 100}).get("orders", []) if (z.get("client_order_id") or "").startswith("gap-")]
     def info(self, oid, side):
         """(still waiting?, contracts filled, dollars at our side's price, fees)"""
@@ -148,13 +152,22 @@ class Bot:
         self.x, self.feed, self.link, self.K, self.skip, self.hold, self.C, self.n = x, feed, {}, collections.defaultdict(list), {}, {}, {}, collections.Counter()
         sold = {y["bet"] for y in rows(SALES)}
         for y in rows(BETS):
-            if y["at"] + y["ticker"] not in sold: self.hold[y["ticker"]] = dict(y, oid=None, px=None)
+            if y["at"] + y["ticker"] not in sold: self.hold[y["ticker"]] = dict(y, oid=None, px=None, S={})
         for t, y in self.hold.items(): self.recover(t, y)
     def recover(self, t, y):
+        """after a restart: add up everything our sell orders already did for this bet, and find the one still waiting"""
+        y["S"] = {}
         for z in self.x.mine(t):
             if not z["client_order_id"].startswith("gap-s-") or z["created_time"][:19] < y["at"]: continue
-            if float(z["fill_count_fp"]) > 0: y["oid"] = z["order_id"]; y["px"] = 0; return
-            if z["status"] == "resting": y["oid"] = z["order_id"]; y["px"] = round(float(z["yes_price_dollars"]) if y["side"] == "YES" else 1 - float(z["yes_price_dollars"]), 4)
+            on = self.read(y, z["order_id"])
+            if on: y["oid"] = z["order_id"]; y["px"] = round(float(z["yes_price_dollars"]) if y["side"] == "YES" else 1 - float(z["yes_price_dollars"]), 4)
+    def read(self, y, oid):
+        """add up one sell order; True while it is still waiting"""
+        on, n, d, f = self.x.info(oid, y["side"]); old = y["S"].get(oid, (0,))[0]; y["S"][oid] = (n, d, f)
+        if n > old + 0.005 and self.left(y) >= 0.005: log(f"partly sold {y['what']}: {n - old:.2f}, {self.left(y):.2f} left")
+        return on
+    def left(self, y): return round(float(y.get("n") or 1) - sum(z[0] for z in y["S"].values()), 2)
+    def got(self, y): return sum(z[1] - z[2] for z in y["S"].values())
     def money(self):
         got = {y["bet"]: float(y["got"]) for y in rows(SALES)}; pnl = risk = 0.0
         for y in rows(BETS):
@@ -162,7 +175,7 @@ class Bot:
             if y["at"] + t in got: pnl += got[y["at"] + t] - c; continue
             if t not in o.DONE:
                 m = self.x.r._get("/markets/" + t, {})["market"]
-                if m["status"] in ("finalized", "settled"): v = float(m.get("settlement_value_dollars") or (m.get("result") == "yes")); o.DONE[t] = v if y["side"] == "YES" else 1 - v; self.hold.pop(t, None); log(f"RESULT {y['what']}: {100*(o.DONE[t]-c):+.1f}c")
+                if m["status"] in ("finalized", "settled"): v = float(m.get("settlement_value_dollars") or (m.get("result") == "yes")); h = self.hold.pop(t); o.DONE[t] = (v if y["side"] == "YES" else 1 - v) * self.left(h) + self.got(h); log(f"RESULT {y['what']}: {100*(o.DONE[t]-c):+.1f}c")
             if t in o.DONE: pnl += o.DONE[t] - c
             else: risk += c
         return pnl, risk
@@ -236,6 +249,7 @@ class Bot:
         if G is None: self.skip[k] = now + 300; log("no odds credits left for checks, waiting"); return
         b, a = self.x.book(t, side)
         if not 0 < b < a < 1 or a - b > 0.03: return
+        if self.x.room(t, side) < 1: log(f"skip {what} at {100*a:.0f}c: less than 1 contract for sale"); return
         z = self.judge(G, names, team, m, side, a)
         if isinstance(z, str): log(f"skip {what} at {100*a:.0f}c ({names[1]} at {names[0]}): {z}"); return
         v, P = z; pnl, risk = self.money()
@@ -246,10 +260,10 @@ class Bot:
         self.skip[k] = now + 20
         try: _, n, d, f = self.x.info(oid, side)
         except Exception as ex:                          # never lose track of a contract we own
-            log(f"error reading the buy ({str(ex)[:60]}), using the position"); time.sleep(2); n = abs(self.x.position(t)); d, f = a, fee(a)
+            log(f"error reading the buy ({str(ex)[:60]}), using the position"); time.sleep(2); n = abs(self.x.position(t)); d, f = a * n, fee(a) * n
         if n <= 0: log(f"{what}: not filled at {100*a:.0f}c"); return
-        y = dict(at=stamp(), ticker=t, side=side, what=what, game=f"{names[1]} at {names[0]}", sport=sp, xi=m.get("exchange_index") or 0, books=round(v, 4), cost=round(d + f, 4), order=oid, who=" ".join(f"{b}:{p:.3f}" for b, p in P.items()))
-        add(BETS, y); self.hold[t] = dict(y, oid=None, px=None); log(f"BOUGHT 1 {what} at {100*d:.0f}c + {100*f:.1f}c fee ({y['game']}), books say {100*v:.1f}c ({', '.join(P)})")
+        y = dict(at=stamp(), ticker=t, side=side, what=what, game=f"{names[1]} at {names[0]}", sport=sp, xi=m.get("exchange_index") or 0, books=round(v, 4), cost=round(d + f, 4), order=oid, who=" ".join(f"{b}:{p:.3f}" for b, p in P.items()), n=round(n, 2))
+        add(BETS, y); self.hold[t] = dict(y, oid=None, px=None, S={}); log(f"BOUGHT {n:g} {what} at {100*d/n:.0f}c + {100*f:.1f}c fee ({y['game']}), books say {100*v:.1f}c ({', '.join(P)})")
         self.manage(t, now); return True
     # the sale
     def fair(self, t, y, G=None):
@@ -265,58 +279,64 @@ class Bot:
         return None, False
     def against(self, t, y, v, past, now):
         """have the books really changed against us? -> their price for our side (None when they left our line), or False"""
-        c = float(y["cost"])
+        c = float(y["cost"]) / float(y.get("n") or 1)
         if not (past or v is not None and v <= c) or now < y.get("ask", 0): return False
         G = self.checked(y["sport"]); y["ask"] = now + 8
         if G is None: return (v, past)
         v2, past2 = self.fair(t, y, G); return (v2, past2) if past2 or v2 is not None and v2 <= c else False
-    def now(self, t, y, b, why):
-        """sell at Kalshi's bid right away; True when sold"""
-        if y["oid"] and not self.pull(t, y): return True
-        y["oid"] = self.x.place(t, y["side"], False, b, int(y["xi"]), False)
-        if y["oid"]:
-            _, n, d, f = self.x.info(y["oid"], y["side"])
-            if n > 0: self.done(t, y, d, f, why); return True
-        y["oid"] = y["px"] = None; return False
-    def done(self, t, y, d, f, why):
-        add(SALES, dict(at=stamp(), bet=y["at"] + t, got=round(d - f, 4), why=why, order=y["oid"])); self.hold.pop(t); self.skip[t.split("-", 1)[1].rsplit("-", 1)[0]] = time.time() + AGAIN_S
-        log(f"SOLD 1 {y['what']} at {100*d:.0f}c: {100*(d-f-float(y['cost'])):+.1f}c after fees ({why})")
+    def done(self, t, y, why):
+        """close the bet once all of it is sold; False while some is left"""
+        if self.left(y) >= 0.005: return False
+        g = self.got(y); d = sum(z[1] for z in y["S"].values()); add(SALES, dict(at=stamp(), bet=y["at"] + t, got=round(g, 4), why=why, order=y["oid"])); self.hold.pop(t); self.skip[t.split("-", 1)[1].rsplit("-", 1)[0]] = time.time() + AGAIN_S
+        log(f"SOLD {float(y.get('n') or 1):g} {y['what']} at {100*d/float(y.get('n') or 1):.1f}c: {100*(g-float(y['cost'])):+.1f}c after fees ({why})"); return True
     def pull(self, t, y):
-        """take our waiting sale out; True when it is really gone, False when it filled"""
+        """take our waiting sale out; True when it is really gone, False when it sold everything"""
         self.x.cancel(y["oid"], t, int(y["xi"]))
         for _ in range(8):
-            on, n, d, f = self.x.info(y["oid"], y["side"])
-            if n > 0: self.done(t, y, d, f, "sell limit filled"); return False
+            on = self.read(y, y["oid"])
+            if self.done(t, y, "sell limit filled"): return False
             if not on: y["oid"] = y["px"] = None; return True
             time.sleep(0.4)
         raise RuntimeError("sale did not cancel")
+    def now(self, t, y, b, why):
+        """sell what is left right away at Kalshi's bids, down to SLIP under the best one; True when all of it is gone"""
+        if y["oid"] and not self.pull(t, y): return True
+        y["oid"] = self.x.place(t, y["side"], False, max(0.01, round(b - SLIP, 2)), int(y["xi"]), False, self.left(y))
+        if y["oid"]:
+            self.read(y, y["oid"])
+            if self.done(t, y, why): return True
+        y["oid"] = y["px"] = None; return False
     def manage(self, t, now=None):
-        now = now or time.time(); y = self.hold[t]; c = float(y["cost"]); s = y["side"]; b, a = self.x.book(t, s)
+        now = now or time.time(); y = self.hold[t]; c = float(y["cost"]); s = y["side"]; b, a = self.x.book(t, s); each = c / float(y.get("n") or 1)       # each = what one contract cost
         self.price(t, *((b, a) if s == "YES" else (1 - a, 1 - b)), now)
         if y["oid"]:
-            on, n, d, f = self.x.info(y["oid"], s)
-            if n > 0: return self.done(t, y, d, f, "sell limit filled")
-            if not on: y["oid"] = y["px"] = None
-        if 0 < b < 1 and b <= c - STOP and now - dt.datetime.fromisoformat(y["at"] + "+00:00").timestamp() > STEADY_S and self.steady(t, now):
+            on = self.read(y, y["oid"])
+            if not on and self.left(y) >= 0.005: y["oid"] = y["px"] = None
+        if self.done(t, y, "sell limit filled"): return              # also when it filled while the bot was off
+        if not 0 < b < 1 or b > each - STOP: y["under"] = None
+        elif not y.get("under"): y["under"] = now                    # first seen this far down
+        if y.get("under") and now - y["under"] >= STEADY_S:
             self.now(t, y, b, "stop"); return
-        v, past = self.fair(t, y); z = 0 < b < 1 and self.against(t, y, v, past, now); low = None
+        v, past = self.fair(t, y); low = None
+        if now >= y.get("until", 0): y["z"] = 0 < b < 1 and self.against(t, y, v, past, now); y["until"] = now + 8 if y["z"] else 0
+        z = 0 < b < 1 and y["z"]                                     # a confirmed change counts for 8 s, so leftovers go out without asking again
         if z:
             v = z[0]
             if v is None or b >= v - GIVE - 1e-9:
-                if self.now(t, y, b, "the books changed"): return
+                self.now(t, y, b, "the books changed"); return       # anything left goes out on the next pass
             low = v                                      # Kalshi fell further than the books: wait just under the books, at a loss if needed
             y["low"] = now + 20
-        elif v is not None and v <= c and now < y.get("low", 0): low = v
+        elif v is not None and v <= each and now < y.get("low", 0): low = v
         if v is None: v = float(y.get("last") or y["books"])
-        y["last"] = v; least = c + PROFIT; p = least
+        y["last"] = v; least = each + PROFIT; p = least
         for _ in range(2): p = least + self.x.sale_fee(t) * p * (1 - p)                  # room for the waiting-order fee
         px = min(0.99, max(up(p), down(v - UNDER))) if low is None else max(0.01, down(low - UNDER))
         if 0 < b and px <= b: px = round(b + 0.01, 2)                        # already worth more: first in line above the best bid
         if y["oid"] and abs(px - y["px"]) < 0.005: return
         if not 0 < b < a or now < y.get("wait", 0) or y["oid"] and not self.pull(t, y): return
-        y["oid"] = self.x.place(t, s, False, px, int(y["xi"]), True); y["px"] = px if y["oid"] else None
+        y["oid"] = self.x.place(t, s, False, px, int(y["xi"]), True, self.left(y)); y["px"] = px if y["oid"] else None
         if not y["oid"]: y["wait"] = now + 15
-        if y["oid"]: log(f"sell limit: {y['what']} at {100*px:.0f}c (cost {100*c:.1f}c, books {100*v:.1f}c, Kalshi {100*b:.0f}/{100*a:.0f})")
+        if y["oid"]: log(f"sell limit: {y['what']} at {100*px:.0f}c (cost {100*each:.1f}c, books {100*v:.1f}c, Kalshi {100*b:.0f}/{100*a:.0f})")
 
 def report(b):
     pnl, risk = b.money(); Z = {y["bet"]: y for y in rows(SALES)}; R = rows(BETS)
