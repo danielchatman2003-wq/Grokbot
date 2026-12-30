@@ -4,11 +4,11 @@ Waits with a 1-contract bid on a team at least ROOM under its devigged sportsboo
 has one), at Kalshi's best bid or 1c above it; in live games up to DEEP below the best bid, so both sides wait and the price comes to us. Both teams of a game can have a bid. The bid is pulled as soon as the odds move so the
 room is under KEEP, when too few books have fresh prices, or just before the game starts. After a fill, a
 SELL order waits on the same team at the best price that makes PROFIT or more after fees and is not under what the sportsbooks say it is
-worth. If it never sells, the contract is held to the end. If both teams were bought at once, the pair is held: its profit is certain.
+worth. Once it is sold the bot starts over with a new bid, as often as it can, never holding more than 1 contract of a team. If it never sells, the contract is held to the end. If both teams were bought at once, the pair is held: its profit is certain.
 Before a real bid, w.checked() asks when the books were really read: 3+ books read in the last 20 s must give the same answer. That is good for
 CHECK_OK_S while the websocket shows no change; any change comes over the websocket within about a second and is acted on at once.
 Live games: Kalshi often moves before the sportsbooks, so we only bid when Kalshi's price has been steady for CALM_S, and pull if it drops 1c.
-Real bids: post-only, 1 contract, expire by themselves after LIFE_S (a crash can not leave one behind). Client order ids start with "mm-";
+Real bids: post-only, 1 contract, expire by themselves after LIFE_S (a crash can not leave one behind). Sales live SELL_LIFE_S to keep their place in line. Client order ids start with "mm-";
 recover() finds any fill or leftover bid from the account itself. Limits: MAX_REAL dollars in open bets + bids, no new bids after LOSS_LIMIT
 or while data/mm_stop exists.
 On paper a bid only counts as filled when a real Kalshi trade happens BELOW it while it was waiting (a trade at our price may not reach us).
@@ -27,7 +27,7 @@ from odds_scan import day, kalshi
 ROOM, KEEP, PROFIT, LAG, MARK_S = 0.02, 0.01, 0.01, 1.0, 600
 AGE, BOOKS = {"upcoming": 300, "live": 120}, {"upcoming": 3, "live": 3}   # websocket age = time since the price last changed
 CHECK_OK_S, DEEP = 120, 0.05
-MAX_REAL, LOSS_LIMIT, LIFE_S, CALM_S = 4.00, 2.00, 45, 10
+MAX_REAL, LOSS_LIMIT, LIFE_S, SELL_LIFE_S, CALM_S = 4.00, 2.00, 45, 600, 10
 AHEAD_S, STOP_S, FAIR_LO, FAIR_HI, MAX_RISK = 12 * 3600, 120, 0.12, 0.88, 10.0
 FILLS, SALES, MARKS, STOPFILE = "data/mm_fills.csv", "data/mm_sales.csv", "data/mm_marks.csv", "data/mm_stop"
 SPORTS = {k: s for k, s in o.SPORT if s != "tennis"}
@@ -41,7 +41,7 @@ class Exchange(o.Exchange):
     def post(self, side, t, n, px, xi):
         """post-only order that expires by itself. Returns the order id or None"""
         cid = f"mm-{uuid.uuid4()}"
-        b = {"ticker": t, "client_order_id": cid, "side": side, "count": f"{n:.2f}", "price": f"{px:.4f}", "time_in_force": "good_till_canceled", "expiration_time": int(time.time()) + LIFE_S,
+        b = {"ticker": t, "client_order_id": cid, "side": side, "count": f"{n:.2f}", "price": f"{px:.4f}", "time_in_force": "good_till_canceled", "expiration_time": int(time.time()) + (LIFE_S if side == "bid" else SELL_LIFE_S),
              "post_only": True, "cancel_order_on_pause": True, "self_trade_prevention_type": "taker_at_cross", "exchange_index": xi}
         try: st, d = self.send("POST", "/portfolio/events/orders", b)
         except requests.RequestException as ex:
@@ -88,8 +88,7 @@ def sell_price(c, v, bid, ask, mf):
 class Bot:
     def __init__(self, x, feed):
         self.x, self.feed = x, feed; self.G, self.mf, self.Q, self.old = {}, {}, {}, []; self.looked, self.traded = {}, {}; self.n = dict(bids=0, pulled=0)
-        self.F = {y["ticker"]: y for y in rows(FILLS)}; self.M = {y["ticker"] for y in rows(MARKS)}; self.t_list = 0; self.mid = {}; self.odd = set(); self.ok = {}; self.wait = {}; self.S = {}; self.sold = {}
-        for y in rows(SALES): self.sold.setdefault(y["ticker"], []).append(y)
+        self.load(); self.M = {(y["ticker"], y["at"]) for y in rows(MARKS)}; self.t_list = 0; self.mid = {}; self.odd = set(); self.ok = {}; self.wait = {}; self.S = {}
         if o.LIVE: self.recover()
     def refresh(self):
         def one(k):
@@ -125,12 +124,20 @@ class Bot:
         p2 = price(z, P, *args) if z is not None else None
         if p2 is None: return None
         self.wait.pop(t); self.ok[t] = (now, v, p2); return min(px, p2)
+    def load(self):
+        """F = newest buy per team, sold = its sales, past = [(buy, result)] of finished round trips, ids = every order already in the files"""
+        self.F, self.sold, self.past = {}, {}, []; Z = rows(SALES); self.ids = {y["order"] for y in rows(FILLS) + Z}
+        for y in rows(FILLS): self.start(y, [z for z in Z if z["ticker"] == y["ticker"] and z["buy"] == y["at"]])
+    def start(self, y, sales=()):
+        t = y["ticker"]
+        if t in self.F: self.past.append((self.F[t], self.pnl(t)))
+        self.F[t] = y; self.sold[t] = list(sales)
     def left(self, t): return float(self.F[t]["n"]) - sum(float(z["n"]) for z in self.sold.get(t, []))
     def open(self, t): return t in self.F and t not in o.DONE and self.left(t) > 0.005
     def other(self, t): return next((m["ticker"] for m in self.G.get(t.rsplit("-", 1)[0], (0, []))[1] if m["ticker"] != t), None)
     def risk(self, real): return sum(float(y["cost"]) * self.left(t) / float(y["n"]) for t, y in self.F.items() if self.open(t) and bool(y["order"]) == real) + sum(q["px"] * q["n"] for q in self.Q.values() if bool(q["oid"]) == real)
     def pnl(self, t): return o.DONE.get(t, 0) * self.left(t) + sum(float(z["got"]) for z in self.sold.get(t, [])) - float(self.F[t]["cost"])
-    def result(self, real): return sum(self.pnl(t) for t, y in self.F.items() if not self.open(t) and bool(y["order"]) == real)
+    def result(self, real): return sum(p for y, p in self.past if bool(y["order"]) == real) + sum(self.pnl(t) for t, y in self.F.items() if not self.open(t) and bool(y["order"]) == real)
     def pull(self, t, now):
         q = self.Q[t]
         if q["oid"]:                                       # Kalshi may show it as waiting for a second after the cancel: it stays in Q until it is really gone
@@ -150,27 +157,27 @@ class Bot:
         if n > 0: self.fill(q, now, v, n, d + f)
     def recover(self):
         """from the account itself: cancel bids we do not know about, save fills we missed"""
-        known = {q["oid"] for q in [*self.Q.values(), *self.S.values()]} | {y["order"] for y in self.F.values()} | {z["order"] for Z in self.sold.values() for z in Z}
+        known = {q["oid"] for q in [*self.Q.values(), *self.S.values()]} | self.ids
         for z in self.x.mine():
             if z["order_id"] in known: continue
             t = z["ticker"]
             if z["status"] == "resting": self.x.cancel(z["order_id"], t, z.get("exchange_index") or 0)
             _, n, d, f = self.x.get(z["order_id"])
             if z.get("book_side") == "ask":
-                if n > 0 and t in self.F: self.sale(t, n, d - f, z["order_id"])
+                if n > 0 and self.open(t): self.sale(t, n, d - f, z["order_id"])
                 continue
-            if n > 0 and t in self.F: log(f"error: a second fill on {t} ({n:g} for ${d:.2f}) is not in the results") if z["order_id"] not in self.odd else None; self.odd.add(z["order_id"])
+            if n > 0 and self.open(t): log(f"error: a second fill on {t} ({n:g} for ${d:.2f}) is not in the results") if z["order_id"] not in self.odd else None; self.odd.add(z["order_id"])
             elif n > 0: self.fill(dict(t=t, e=t.rsplit("-", 1)[0], team=t.split("-")[-1], stage="live", px=round(d / n, 4), v=d / n, at=time.time(), mf=0, oid=z["order_id"]), time.time(), None, n, d + f)
     def filled(self, q, now):
         """did a real trade go through below our bid while it was waiting?"""
         d = self.x.r._get("/markets/trades", {"ticker": q["t"], "min_ts": int(q["at"]), "limit": 1000})
         return any(q["at"] + LAG <= unstamp(z["created_time"]) <= q.get("end", now) and float(z["yes_price_dollars"]) < q["px"] - 1e-9 for z in d.get("trades", []))
     def fill(self, q, now, v, n=1.0, cost=None):
-        t, px = q["t"], q["px"]; other = next((z for z in self.F if z != t and z.rsplit("-", 1)[0] == q["e"]), None); cost = px + q["mf"] * px * (1 - px) if cost is None else cost
-        y = dict(at=stamp(now), ticker=t, team=q["team"], stage=q["stage"], px=px, n=n, cost=round(cost, 4), fair_bid=round(q["v"], 4), fair_fill="" if v is None else round(v, 4), waited=round(now - q["at"]), order=q["oid"]); self.F[t] = y; add(FILLS, y)
+        t, px = q["t"], q["px"]; other = next((z for z in self.F if z != t and z.rsplit("-", 1)[0] == q["e"] and self.open(z)), None); cost = px + q["mf"] * px * (1 - px) if cost is None else cost
+        y = dict(at=stamp(now), ticker=t, team=q["team"], stage=q["stage"], px=px, n=n, cost=round(cost, 4), fair_bid=round(q["v"], 4), fair_fill="" if v is None else round(v, 4), waited=round(now - q["at"]), order=q["oid"]); self.start(y); self.ids.add(y["order"]); add(FILLS, y)
         log(f"{'BOUGHT' if q['oid'] else 'PAPER FILL'} {n:g} {q['team']} at {100*px:.0f}c ({q['stage']}), sportsbooks said {100*q['v']:.1f}c" + (f", now {100*v:.1f}c" if v is not None else "") + (f" | PAIRED, locks {100*(min(n, float(self.F[other]['n']))-cost-float(self.F[other]['cost'])):+.1f}c" if other else ""))
     def sale(self, t, n, got, oid):
-        y = dict(at=stamp(time.time()), ticker=t, n=n, got=round(got, 4), order=oid); self.sold.setdefault(t, []).append(y); add(SALES, y); F = self.F[t]
+        F = self.F[t]; y = dict(at=stamp(time.time()), ticker=t, buy=F["at"], n=n, got=round(got, 4), order=oid); self.sold.setdefault(t, []).append(y); self.ids.add(oid); add(SALES, y)
         log(f"{'SOLD' if F['order'] else 'PAPER SALE'} {n:g} {F['team']} at {100*got/n:.1f}c after fee, bought for {100*float(F['cost'])/float(F['n']):.1f}c: {100*(got-n*float(F['cost'])/float(F['n'])):+.1f}c")
     def sells(self, now, stop, look):
         """keep one sell order waiting for every team we hold"""
@@ -216,14 +223,14 @@ class Bot:
                 continue
             if "end" not in q and now - self.traded.get(q["t"], 0) < 10: continue
             if "end" in q and now < q["end"] + 3: continue
-            self.traded[q["t"]] = now; hit = q["t"] not in self.F and self.filled(q, now)
+            self.traded[q["t"]] = now; hit = not self.open(q["t"]) and self.filled(q, now)
             if "end" in q: self.old.remove(q)
             if hit:
                 self.Q.pop(q["t"], None); z = look(q["e"], q["t"]); self.fill(q, now, z and z[0])
         for t, y in self.F.items():                                             # 3. where did the odds go after a fill?
-            if t in self.M or now - unstamp(y["at"] + "Z") < MARK_S: continue
+            if (t, y["at"]) in self.M or now - unstamp(y["at"] + "Z") < MARK_S: continue
             z = look(t.rsplit("-", 1)[0], t)
-            if z or now - unstamp(y["at"] + "Z") > 3 * MARK_S: self.M.add(t); add(MARKS, dict(ticker=t, fair=round(z[0], 4) if z else ""))
+            if z or now - unstamp(y["at"] + "Z") > 3 * MARK_S: self.M.add((t, y["at"])); add(MARKS, dict(ticker=t, at=y["at"], fair=round(z[0], 4) if z else ""))
 
         stop = os.path.exists(STOPFILE); k = 0
         self.sells(now, stop, look)
@@ -231,11 +238,11 @@ class Bot:
             stage, S = V[e]; every = 3 if stage == "live" else 30
             if now - self.looked.get(e, 0) < every or k >= 2 and stage != "live": continue
             T = [m["ticker"] for m in self.G[e][1]]; self.looked[e] = now
-            if not any(t in S and t not in self.F and FAIR_LO < S[t][0] < FAIR_HI for t in T): continue
+            if not any(t in S and not self.open(t) and FAIR_LO < S[t][0] < FAIR_HI for t in T): continue
             k += stage != "live"
             for m in self.G[e][1]:
                 t = m["ticker"]
-                if t in self.F or t not in S or not FAIR_LO < S[t][0] < FAIR_HI: continue
+                if self.open(t) or t not in S or not FAIR_LO < S[t][0] < FAIR_HI: continue
                 ot = next(u for u in T if u != t)
                 if self.open(ot):                                               # we hold the other team: only its sale waits now
                     if t in self.Q: self.pull(t, now)
@@ -245,14 +252,14 @@ class Bot:
                 if stage == "live":
                     O = [z[1] for z in H if now - z[0] >= CALM_S]; calm = bool(O) and H[-1][1] >= max(O + [z[1] for z in H]) - 0.0051
                     if cur and H[-1][1] < cur["mid"] - 0.0099: self.pull(t, now); continue       # Kalshi dropped: the sportsbooks may follow
-                if t in self.F or cur and "cut" in cur: continue
+                if self.open(t) or cur and "cut" in cur: continue
                 if cur and abs(b - cur["px"]) < 1e-9: continue                  # we are part of the best bid already
                 full = self.risk(real) - (cur["px"] * cur["n"] if cur else 0) + b > (MAX_REAL if real else MAX_RISK) or real and self.result(True) <= -LOSS_LIMIT
                 deep = DEEP if stage == "live" else 0.0
                 if cur and not stop and b - deep - 1e-9 <= cur["px"] <= b + 1e-9 and KEEP <= v - cur["px"] - mf * cur["px"] * (1 - cur["px"]) <= ROOM + 0.015: continue     # still a good place to wait
                 px = None if stop or full else price(v, P, b, a, mf, deep)
                 if cur and (px is None or abs(px - cur["px"]) > 1e-9): self.pull(t, now); cur = self.Q.get(t)
-                if px is None or cur or not calm or t in self.F: continue
+                if px is None or cur or not calm or self.open(t): continue
                 if real: px = self.sure(e, t, v, px, (b, a, mf, deep), now)
                 if px is None: continue
                 n = 1.0; xi = m.get("exchange_index") or 0; oid = self.x.bid(t, n, px, xi) if real else ""
@@ -266,12 +273,11 @@ def settle(x, F):
             m = x.r._get("/markets/" + t, {})["market"]
             if m["status"] in ("finalized", "settled"): o.DONE[t] = float(m.get("settlement_value_dollars") or (m.get("result") == "yes"))
 def report(x):
-    b = Bot.__new__(Bot); b.F = {y["ticker"]: y for y in rows(FILLS)}; b.sold = {}; b.G = {}; b.Q = {}; F = b.F; settle(x, F); c = lambda t: float(F[t]["cost"]) / float(F[t]["n"])
-    for y in rows(SALES): b.sold.setdefault(y["ticker"], []).append(y)
-    M = {y["ticker"]: y["fair"] for y in rows(MARKS)}
+    b = Bot.__new__(Bot); b.load(); settle(x, [t for t in b.F if b.open(t)]); M = {(y["ticker"], y["at"]): y["fair"] for y in rows(MARKS)}; c = lambda y: float(y["cost"]) / float(y["n"])
+    A = [(y, p, "sold") for y, p in b.past] + [(y, b.pnl(t), "open" if b.open(t) else "held" if b.left(t) > 0.005 else "sold") for t, y in b.F.items()]
     for name, ok in (("REAL MONEY, live games", lambda y: y["order"]), ("paper, live games", lambda y: not y["order"] and y["stage"] == "live"), ("paper, upcoming games", lambda y: not y["order"] and y["stage"] == "upcoming")):
-        T = [t for t in F if ok(F[t])]; m = [float(M[t]) - c(t) for t in T if M.get(t)]; S = [t for t in T if not b.open(t) and t in b.sold]; d = [t for t in T if not b.open(t) and t not in b.sold]; O = [t for t in T if b.open(t)]
-        print(f"MARKET MAKING {name}: {len(T)} bought, {len(S)} sold {100*sum(map(b.pnl, S)):+.1f}c, {len(d)} held to the end {100*sum(map(b.pnl, d)):+.1f}c, {len(O)} open for ${sum(c(t)*b.left(t) for t in O):.2f}" + (f" | sportsbooks 10 min after buying: {100*sum(m)/len(m):+.1f}c over cost ({len(m)} checked)" if m else ""))
+        T = [z for z in A if ok(z[0])]; w = lambda k: [p for _, p, h in T if h == k]; m = [float(M[y["ticker"], y["at"]]) - c(y) for y, _, _ in T if M.get((y["ticker"], y["at"]))]
+        print(f"MARKET MAKING {name}: {len(T)} bought, {len(w('sold'))} sold {100*sum(w('sold')):+.1f}c, {len(w('held'))} held to the end {100*sum(w('held')):+.1f}c, {len(w('open'))} open for ${sum(c(y)*b.left(y['ticker']) for y, _, h in T if h == 'open'):.2f}" + (f" | sportsbooks 10 min after buying: {100*sum(m)/len(m):+.1f}c over cost ({len(m)} checked)" if m else ""))
 
 def main():
     x = Exchange()
@@ -287,7 +293,7 @@ def main():
             V = b.step()
             if time.time() - t_log > 120:
                 t_log = time.time(); up = sum(z[0] == "upcoming" for z in V.values())
-                log(f"{len(V)-up} live and {up} upcoming games with odds | {len(b.Q)} bids waiting: " + ", ".join(f"{'REAL ' if q['oid'] else ''}{q['team']} {100*q['px']:.0f}c (worth {100*q['v']:.0f})" for q in list(b.Q.values())[:6]) + "".join(f" | selling {b.F[t]['team']} at {100*q['px']:.0f}c" for t, q in b.S.items()) + f" | {b.n['bids']} placed, {b.n['pulled']} pulled, {len(b.F)} fills | real: ${b.risk(True):.2f} in use, result {100*b.result(True):+.1f}c")
+                log(f"{len(V)-up} live and {up} upcoming games with odds | {len(b.Q)} bids waiting: " + ", ".join(f"{'REAL ' if q['oid'] else ''}{q['team']} {100*q['px']:.0f}c (worth {100*q['v']:.0f})" for q in list(b.Q.values())[:6]) + "".join(f" | selling {b.F[t]['team']} at {100*q['px']:.0f}c" for t, q in b.S.items()) + f" | {b.n['bids']} placed, {b.n['pulled']} pulled, {len(b.past) + len(b.F)} fills | real: ${b.risk(True):.2f} in use, result {100*b.result(True):+.1f}c")
         except Exception as ex: log(f"error {type(ex).__name__} {str(ex)[:140]}"); time.sleep(5)
         time.sleep(1)
 if __name__ == "__main__": main()
