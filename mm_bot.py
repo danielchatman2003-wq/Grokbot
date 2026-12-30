@@ -25,7 +25,7 @@ from odds_scan import day, kalshi
 
 ROOM, KEEP, LOCK, LAG, MARK_S = 0.02, 0.01, 0.01, 1.0, 600
 AGE, BOOKS = {"upcoming": 300, "live": 120}, {"upcoming": 3, "live": 3}   # websocket age = time since the price last changed
-CHECK_OK_S, DEEP = 120, 0.03
+CHECK_OK_S, DEEP = 120, 0.05
 MAX_REAL, LOSS_LIMIT, LIFE_S, CALM_S = 4.00, 2.00, 45, 10
 AHEAD_S, STOP_S, FAIR_LO, FAIR_HI, MAX_RISK = 12 * 3600, 120, 0.12, 0.88, 10.0
 FILLS, MARKS, STOPFILE = "data/mm_fills.csv", "data/mm_marks.csv", "data/mm_stop"
@@ -181,12 +181,12 @@ class Bot:
             if z or now - unstamp(y["at"] + "Z") > 3 * MARK_S: self.M.add(t); add(MARKS, dict(ticker=t, fair=round(z[0], 4) if z else ""))
 
         stop = os.path.exists(STOPFILE); k = 0
-        for e in sorted(V, key=lambda e: self.looked.get(e, 0)):                # 4. place or move bids, oldest look first
+        for e in sorted(V, key=lambda e: (V[e][0] != "live", self.looked.get(e, 0))):     # 4. place or move bids: live games first, then the oldest look
             stage, S = V[e]; every = 3 if stage == "live" else 30
-            if now - self.looked.get(e, 0) < every or k >= 4: continue
+            if now - self.looked.get(e, 0) < every or k >= 2 and stage != "live": continue
             T = [m["ticker"] for m in self.G[e][1]]; self.looked[e] = now
             if not any(t in S and t not in self.F and FAIR_LO < S[t][0] < FAIR_HI for t in T): continue
-            k += 1
+            k += stage != "live"
             for m in self.G[e][1]:
                 t = m["ticker"]
                 if t in self.F or t not in S or not FAIR_LO < S[t][0] < FAIR_HI: continue
