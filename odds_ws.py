@@ -3,6 +3,7 @@
 Buy:  1 contract as a taker when Kalshi's ask + fee is EDGE under the devigged sportsbook price (rules in odds_live.py: every fresh
       book agrees, one bet per game, MAX_RISK open, LOSS_LIMIT) and it is still true once MIN_BOOKS books have sent prices
       NEWER than the moment it first looked cheap. Kalshi often moves first, so older book prices prove nothing.
+      Last check: Pinnacle's live price, devigged, must also be EDGE above the cost. No fresh Pinnacle price = no buy.
 Sell: when Kalshi's bid after the fee is SELL_EDGE above what every fresh book says our team is worth, also confirmed. Else hold to the end.
 data/odds_stop blocks new buys; open bets are still managed.
 usage: python3 odds_ws.py [--live]             run
@@ -11,6 +12,7 @@ usage: python3 odds_ws.py [--live]             run
 import datetime as dt, json, os, sys, threading, time, urllib.parse
 import odds_live as o                                    # reads --live / --report from the command line
 import pair98 as p98
+import pinnacle
 from odds_live import add, cheap, devig, fee, find, log, look, prob, rows
 
 SELL_EDGE, CONFIRM_S, GAME_GAP_S, WS_AGE = 0.01, 2.0, 2.0, 20
@@ -142,11 +144,15 @@ class Bot:
             if not z: continue
             pnl, risk = self.money(); v, P, a = z[:3]
             if os.path.exists(o.STOPFILE) or pnl <= -o.LOSS_LIMIT or risk + a > o.MAX_RISK: log(f"{m['yes_sub_title']} looks cheap, but no new bets: stop file, loss limit or ${o.MAX_RISK:.0f} already in open bets"); continue
+            pv, why = pinnacle.chance(sport, {q["ticker"]: q["yes_sub_title"] or "" for q in ms}, t)
+            if pv is None or pv - a - fee(a) < o.EDGE - 1e-9:
+                self.next[e] = time.time() + 60                    # the free key has few requests: leave this game alone for a minute
+                log(f"{m['yes_sub_title']} at {100*a:.0f}c: skipped, sportsbooks say {100*v:.1f}c but Pinnacle " + (f"has {why}" if pv is None else f"says {100*pv:.1f}c")); return
             got, oid = self.fills(t, "bid", a, m.get("exchange_index") or 0)
             if got[0] <= 0: log(f"{m['yes_sub_title']}: not filled at {100*a:.0f}c"); continue
             y = dict(at=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), ticker=t, team=m["yes_sub_title"], fair=round(v, 4), ask=a, n=got[0], cost=round(got[1] + got[2], 4), order=oid, books=" ".join(f"{k}:{p:.3f}" for k, p in P))
             self.have.add(e); self.hold[t] = y; add(o.CSV, y)
-            log(f"{'BOUGHT' if o.LIVE else 'PAPER BET'} 1 {y['team']} at {100*got[1]/got[0]:.0f}c + {100*got[2]:.1f}c fee, sportsbooks say {100*v:.1f}c, edge {100*z[3]:+.1f}c"); return
+            log(f"{'BOUGHT' if o.LIVE else 'PAPER BET'} 1 {y['team']} at {100*got[1]/got[0]:.0f}c + {100*got[2]:.1f}c fee, sportsbooks say {100*v:.1f}c, Pinnacle {100*pv:.1f}c"); return
     def loop(self):
         E = {e: o.sport_of(e) for e in list(self.cands) + [t.rsplit("-", 1)[0] for t in self.hold]}
         E = {e: s for e, s in E.items() if s}; self.feed.want(set(E.values()))
