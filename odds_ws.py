@@ -21,6 +21,7 @@ SOLD = o.CSV.replace(".csv", "_sold.csv")
 
 class Feed:
     """newest price per game and book, kept by one websocket per sport"""
+    SNAP = 60                                            # oldest price (seconds) wanted when connecting
     def __init__(self): self.g, self.lock, self.on, self.msgs = {}, threading.Lock(), {}, {}
     def take(self, sport, data):
         with self.lock:
@@ -54,7 +55,7 @@ class Feed:
         while self.on.get(sport):
             w = None
             try:
-                w = websocket.create_connection(f"wss://parlay-api.com/v1/ws/odds/{sport}?markets=h2h&kinds=game&limit=1000&max_age_s=60", header=[f"X-API-Key: {key}"], timeout=20, sslopt={"ca_certs": ca} if ca else {}, **kw)
+                w = websocket.create_connection(f"wss://parlay-api.com/v1/ws/odds/{sport}?markets=h2h&kinds=game&limit=1000&max_age_s={self.SNAP}", header=[f"X-API-Key: {key}"], timeout=20, sslopt={"ca_certs": ca} if ca else {}, **kw)
                 log(f"websocket on: {sport}"); wait = 2
                 while self.on.get(sport):
                     m = json.loads(w.recv())
