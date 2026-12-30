@@ -1,7 +1,8 @@
 """Live sportsbook odds by websocket (parlay-api.com Business plan) vs Kalshi during games. Paper by default; --live = real money.
 
 Buy:  1 contract as a taker when Kalshi's ask + fee is EDGE under the devigged sportsbook price (rules in odds_live.py: every fresh
-      book agrees, one bet per game, MAX_RISK open, LOSS_LIMIT) and it is still true CONFIRM_S later on new prices.
+      book agrees, one bet per game, MAX_RISK open, LOSS_LIMIT) and it is still true once MIN_BOOKS books have sent prices
+      NEWER than the moment it first looked cheap. Kalshi often moves first, so older book prices prove nothing.
 Sell: when Kalshi's bid after the fee is SELL_EDGE above what every fresh book says our team is worth, also confirmed. Else hold to the end.
 data/odds_stop blocks new buys; open bets are still managed.
 usage: python3 odds_ws.py [--live]             run
@@ -31,8 +32,8 @@ class Feed:
                 new = {h: r["home_ml"], a: r["away_ml"]} if r.get("home_ml") and r.get("away_ml") else {r["team"]: r["price"]} if r.get("team") in (h, a) and r.get("price") else {}
                 for t, px in new.items():
                     if ts >= b.get(t, (0, 0))[1]: b[t] = (px, ts)
-    def games(self, sport, now=None):
-        """games that have started, in the shape odds_live's devig code reads; a book is as old as its older side"""
+    def games(self, sport, now=None, after=0):
+        """games that have started, in the shape odds_live's devig code reads; a book is as old as its older side. after: only prices sent since then"""
         now = now or time.time(); out = []
         with self.lock:
             for (h, a), v in self.g.get(sport, {}).items():
@@ -40,7 +41,7 @@ class Feed:
                 except (AttributeError, ValueError): continue
                 if not now - 8 * 3600 < st < now + 900: continue
                 out.append({"home_team": h, "away_team": a, "bookmakers": [{"key": k, "markets": [{"key": "h2h", "age_seconds": now - min(b[h][1], b[a][1]),
-                            "outcomes": [{"name": h, "price": b[h][0]}, {"name": a, "price": b[a][0]}]}]} for k, b in v["books"].items() if h in b and a in b]})
+                            "outcomes": [{"name": h, "price": b[h][0]}, {"name": a, "price": b[a][0]}]}]} for k, b in v["books"].items() if h in b and a in b and min(b[h][1], b[a][1]) > after]})
         return out
     def run(self, sport):
         import websocket
@@ -99,12 +100,14 @@ class Bot:
             if t in o.DONE: pnl += o.DONE[t] * float(y["n"]) - c
             else: risk += c
         return pnl, risk
-    def twice(self, k, ok):
-        """True only when it is still so CONFIRM_S after we first saw it"""
-        if not ok: self.maybe.pop(k, None); return False
-        t0 = self.maybe.setdefault(k, time.time())
-        if time.time() - t0 < CONFIRM_S: return False
-        self.maybe.pop(k); return True
+    def twice(self, k, ok, again):
+        """first look ok -> remember when; later looks count only with book prices sent after that (again(t0) -> fresh look or None)"""
+        if not ok: self.maybe.pop(k, None); return None
+        if k not in self.maybe: self.maybe[k] = time.time(); return None
+        if time.time() - self.maybe[k] < CONFIRM_S: return None
+        z = again(self.maybe[k])
+        if z: self.maybe.pop(k)
+        return z
     def fills(self, t, side, px, xi):
         if not o.LIVE: return (1.0, px, fee(px)), "paper"
         oid = self.x.order(t, side, 1.0, px, xi, False)
@@ -120,8 +123,9 @@ class Bot:
         if len(ms) != 2: return
         games = self.feed.games(sport); mine = [m for m in ms if m["ticker"] in self.hold]
         for m in mine:
-            t = m["ticker"]; z = rich(self.x, games, ms, t)
-            if self.twice("s" + t, bool(z) and z[0] >= SELL_EDGE - 1e-9):
+            t = m["ticker"]; dear = lambda z: z if z and z[0] >= SELL_EDGE - 1e-9 else None
+            z = self.twice("s" + t, dear(rich(self.x, games, ms, t)), lambda t0: dear(rich(self.x, self.feed.games(sport, after=t0), ms, t)))
+            if z:
                 got, oid = self.fills(t, "ask", z[1], m.get("exchange_index") or 0); y = self.hold[t]
                 if got[0] <= 0: log(f"{y['team']}: sale not filled at {100*z[1]:.0f}c"); continue
                 add(SOLD, dict(at=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), ticker=t, team=y["team"], got=round(got[1] - got[2], 4), order=oid)); self.hold.pop(t)
@@ -132,7 +136,10 @@ class Bot:
             if z:
                 self.n += 1; self.best = max(self.best or (-9, ""), (z[3], m["yes_sub_title"]))
                 if time.time() - self.seen.get(t, 0) > 30 or cheap(z): self.seen[t] = time.time(); add(o.LOG, dict(at=time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()), ticker=t, team=m["yes_sub_title"], fair=round(z[0], 4), ask=z[2], edge=round(z[3], 4), books=" ".join(f"{k}:{p:.3f}" for k, p in z[1])))
-            if not self.twice("b" + t, cheap(z)): continue
+            def again(t0):
+                y = look(self.x, self.feed.games(sport, after=t0), ms, t); return y if cheap(y) else None
+            z = self.twice("b" + t, cheap(z), again)
+            if not z: continue
             pnl, risk = self.money(); v, P, a = z[:3]
             if os.path.exists(o.STOPFILE) or pnl <= -o.LOSS_LIMIT or risk + a > o.MAX_RISK: log(f"{m['yes_sub_title']} looks cheap, but no new bets: stop file, loss limit or ${o.MAX_RISK:.0f} already in open bets"); continue
             got, oid = self.fills(t, "bid", a, m.get("exchange_index") or 0)
