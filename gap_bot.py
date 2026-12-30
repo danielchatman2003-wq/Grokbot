@@ -1,8 +1,9 @@
 """Live mispricing bot: buy a live winner, spread or total that is cheap against the devigged sportsbooks, then leave a SELL LIMIT just under what
 they say it is worth. --live = real money.
 
-Spot:  one odds websocket per sport (every price change, no credits) against Kalshi's price list, refreshed every few seconds.
-Check: Kalshi must have been steady (within 1c) for STEADY_S, because books follow Kalshi by 10-35 s in live games and a late book looks like a gap.
+Spot:  one odds websocket per sport (every price change, no credits) against Kalshi's own live
+       price stream (its market LIST can be 17+ seconds old, so that is only used to find the games).
+Check: the price must not have DROPPED more than 1c in the last STEADY_S: books often arrive later than Kalshi, and a late book looks like a gap.
        Then the odds API is asked for prices really read from the books in the last CHECK_AGE seconds: BOOKS or more independent books on the exact
        line, middle one EDGE and every one FLOOR above Kalshi's ask + fee, and the books that moved to another number must not point the other way.
 Buy:   1 contract, right away, never above the price that was checked.
@@ -147,8 +148,45 @@ def value(g, team, m, side):
         if x is not None and x != L: (yes if (x > L) == (side == "YES") else no).add(i)
     return P, len(yes), len(no)
 
+class Prices:
+    """Kalshi's live best bid/ask for the wanted markets. Empty while disconnected, so nothing trades on old prices"""
+    def __init__(self): self.q, self.wanted, self.sent, self.at = {}, set(), set(), 0.0
+    def get(self, t): return self.q.get(t)
+    def want(self, T): self.wanted |= set(T)
+    def run(self):
+        import websocket
+        from kalshi_client import KalshiREST, WS_PATH, WS_URL, signed_headers
+        r = KalshiREST(); p = urllib.parse.urlparse(os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or ""); kw = {"http_proxy_host": p.hostname, "http_proxy_port": p.port, "proxy_type": "http"} if p.hostname else {}
+        ca = os.environ.get("SSL_CERT_FILE") or ("/root/.ccr/ca-bundle.crt" if os.path.exists("/root/.ccr/ca-bundle.crt") else None); wait = 1
+        while True:
+            c = None
+            try:
+                if not self.wanted: time.sleep(1); continue
+                c = websocket.create_connection(WS_URL, header=[f"{k}: {v}" for k, v in signed_headers(r.key_id, r.key, "GET", WS_PATH).items()], timeout=1, sslopt={"ca_certs": ca} if ca else {}, **kw)
+                self.sent = set(); self.at = time.time(); i = 0; log("Kalshi live prices on")
+                while True:
+                    new = sorted(self.wanted - self.sent)[:200]
+                    if new: i += 1; c.send(json.dumps({"id": i, "cmd": "subscribe", "params": {"channels": ["ticker"], "market_tickers": new, "send_initial_snapshot": True}})); self.sent |= set(new)
+                    try: op, raw = c.recv_data(control_frame=True)
+                    except websocket.WebSocketTimeoutException:
+                        if time.time() - self.at > 30: raise RuntimeError("silent for 30 s")
+                        continue
+                    if op == 8: raise RuntimeError("closed by the server")
+                    self.at = time.time(); wait = 1
+                    if op != 1: continue
+                    m = json.loads(raw)
+                    if m.get("type") == "ticker": z = m["msg"]; self.q[z["market_ticker"]] = (float(z.get("yes_bid_dollars") or 0), float(z.get("yes_ask_dollars") or 0))
+                    elif m.get("type") == "error": log(f"error Kalshi stream: {str(m)[:140]}")
+            except Exception as ex: log(f"Kalshi live prices dropped ({str(ex)[:90]}), again in {wait}s")
+            finally:
+                self.q = {}
+                try: c and c.close()
+                except Exception: pass
+            time.sleep(wait); wait = min(wait * 2, 60)
+
 class Bot:
-    def __init__(self, x, feed):
+    def __init__(self, x, feed, px=None):
+        self.px, self.fails, self.sampled = px or Prices(), {}, 0
         self.x, self.feed, self.link, self.K, self.skip, self.hold, self.C, self.n = x, feed, {}, collections.defaultdict(list), {}, {}, {}, collections.Counter()
         sold = {y["bet"] for y in rows(SALES)}
         for y in rows(BETS):
@@ -197,15 +235,23 @@ class Bot:
                 for m in M.markets(pre + kind):
                     k = m["event_ticker"].split("-", 1)[1]
                     if k in E: E[k][2].append(m)
-        now = now or time.time()
-        for _, _, ms in E.values():
-            for m in ms: self.price(m["ticker"], float(m.get("yes_bid_dollars") or 0), float(m.get("yes_ask_dollars") or 0), now)
+        self.px.want(m["ticker"] for _, _, ms in E.values() for m in ms)
         self.link[sp] = E
     def price(self, t, b, a, now):
         if 0 < b < a < 1: L = self.K[t]; L.append((now, (b + a) / 2)); self.K[t] = [z for z in L if now - z[0] < 90]
-    def steady(self, t, now):
-        L = self.K[t]; V = [p for s, p in L if now - s <= STEADY_S + 5]
-        return bool(L) and now - L[0][0] >= STEADY_S and len(V) >= 4 and max(V) - min(V) <= 0.0101
+    def sample(self, now):
+        """remember every live price once a second"""
+        if now - self.sampled < 0.95: return
+        self.sampled = now
+        for E in list(self.link.values()):
+            for _, _, ms in E.values():
+                for m in ms:
+                    q = self.px.get(m["ticker"])
+                    if q: self.price(m["ticker"], *q, now)
+    def dropped(self, t, side, now):
+        """True when our side just fell on Kalshi (or we have not watched it long enough): then the books may simply be late"""
+        L = self.K[t]; V = [p if side == "YES" else 1 - p for s, p in L if now - s <= STEADY_S + 5]
+        return not L or now - L[0][0] < STEADY_S or len(V) < 4 or now - L[-1][0] > 5 or max(V) - V[-1] > 0.0101
     def need(self, t): return EDGE if self.x.sale_fee(t) else EDGE_FREE
     # the check
     def checked(self, sp):
@@ -234,24 +280,25 @@ class Bot:
                 if names not in G or self.skip.get(k, 0) > now or any(t.split("-", 1)[1].startswith(k) for t in self.hold): continue
                 C = []
                 for m in ms:
-                    b, a = float(m.get("yes_bid_dollars") or 0), float(m.get("yes_ask_dollars") or 0)
+                    b, a = self.px.get(m["ticker"]) or (0, 0)
                     if not 0 < b < a < 1 or a - b > 0.03: continue
                     for side, px in (("YES", a), ("NO", round(1 - b, 4))):
                         if not o.FAIR_LO <= px <= o.FAIR_HI or self.skip.get((m["ticker"], side), 0) > now: continue
                         P, yes, no = value(G[names], team, m, side); self.n["prices"] += len(P) > 0
-                        if P and (e := S.median(P.values()) - px - fee(px)) >= self.need(m["ticker"]) - 1e-9 and no <= yes + len(P): C.append((e, m, side, px))
+                        if len(P) >= BOOKS and (e := S.median(P.values()) - px - fee(px)) >= self.need(m["ticker"]) - 1e-9 and no <= yes + len(P): C.append((e, m, side, px))
                 for e, m, side, px in sorted(C, key=lambda z: -z[0])[:3]:
-                    if not self.steady(m["ticker"], now): continue
+                    if self.dropped(m["ticker"], side, now): continue
                     if self.buy(k, sp, names, team, m, side, now): break
     def buy(self, k, sp, names, team, m, side, now):
-        t = m["ticker"]; what = (m["yes_sub_title"] if side == "YES" else "NO on " + m["yes_sub_title"]) + ("" if "GAME-" not in t else " wins"); self.n["gaps"] += 1; self.skip[t, side] = now + 45
+        t = m["ticker"]; what = (m["yes_sub_title"] if side == "YES" else "NO on " + m["yes_sub_title"]) + ("" if "GAME-" not in t else " wins"); self.n["gaps"] += 1
+        k0, at0 = self.fails.get((t, side), (0, 0)); k0 = k0 + 1 if now - at0 < 120 else 0; self.fails[t, side] = (k0, now); self.skip[t, side] = now + min(10 * 2 ** k0, 60)      # look again after 10, 20, 40, 60 s
         G = self.checked(sp)
         if G is None: self.skip[k] = now + 300; log("no odds credits left for checks, waiting"); return
         b, a = self.x.book(t, side)
         if not 0 < b < a < 1 or a - b > 0.03: return
         if self.x.room(t, side) < 1: log(f"skip {what} at {100*a:.0f}c: less than 1 contract for sale"); return
         z = self.judge(G, names, team, m, side, a)
-        if isinstance(z, str): log(f"skip {what} at {100*a:.0f}c ({names[1]} at {names[0]}): {z}"); return
+        if isinstance(z, str): log(f"skip {what} at {100*a:.0f}c ({names[1]} at {names[0]}): {z}"); self.skip[k] = now + 300 if z.startswith("game not in") else 0; return
         v, P = z; pnl, risk = self.money()
         if os.path.exists(STOPFILE) or pnl <= -LOSS_LIMIT or risk + a > MAX_RISK: log(f"{what}: no new buys (stop file, loss limit or ${MAX_RISK:.0f} in open bets)"); self.skip[k] = now + 120; return
         if self.x.position(t): log(f"{what}: already a position there that is not ours, left alone"); self.skip[k] = now + 600; return
@@ -355,15 +402,18 @@ if __name__ == "__main__":
             t0 = time.time()
             try: b.kalshi(*z)
             except Exception as ex: log(f"error prices {z[0]}: {str(ex)[:100]}"); time.sleep(5)
-            time.sleep(max(0.5, (4 if b.link.get(z[1]) else 15) - (time.time() - t0)))
+            time.sleep(max(0.5, 15 - (time.time() - t0)))
     for z in M.SPORTS: threading.Thread(target=prices, args=(z,), daemon=True).start()
-    said = time.time() - 90; tick = 0
+    threading.Thread(target=b.px.run, daemon=True).start()
+    said = time.time() - 60; seen = 0
     while True:
         try:
-            for t in list(b.hold):
-                if tick % 2 == 0: b.manage(t)
-            b.look(); tick += 1
+            now = time.time(); b.sample(now)
+            if now - seen >= 1:
+                seen = now
+                for t in list(b.hold): b.manage(t)
+            b.look()
             if time.time() - said > 120:
-                said = time.time(); pnl, risk = b.money(); live = sum(len(E) for E in b.link.values()); log(f"{live} live games, {b.n['prices']} prices compared, {b.n['gaps']} gaps checked | result {100*pnl:+.1f}c, ${risk:.2f} in open bets")
+                said = time.time(); pnl, risk = b.money(); live = sum(len(E) for E in b.link.values()); log(f"{live} live games, {len(b.px.q)} live Kalshi prices, {b.n['gaps']} gaps checked | result {100*pnl:+.1f}c, ${risk:.2f} in open bets")
         except Exception as ex: log(f"error {type(ex).__name__} {str(ex)[:140]}"); time.sleep(3)
-        time.sleep(1)
+        time.sleep(0.3)
