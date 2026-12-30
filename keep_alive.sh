@@ -2,6 +2,7 @@
 # 24/7 late-leader strategy: keep the score feed up, restart late bots on open positions, watch new live games.
 cd "$(dirname "$0")"
 ./run_feed.sh
+./run_mr.sh
 EV=$(python3 -c "
 from kalshi_client import KalshiREST; r=KalshiREST()
 print(' '.join(sorted({x['ticker'].rsplit('-',1)[0] for x in r._get('/portfolio/positions',{'count_filter':'position'}).get('market_positions',[]) if float(x.get('position_fp') or 0)!=0})))")
