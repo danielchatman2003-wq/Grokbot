@@ -266,7 +266,7 @@ class Bot:
                     O = [z[1] for z in H if now - z[0] >= CALM_S]; calm = bool(O) and H[-1][1] >= max(O + [z[1] for z in H]) - 0.0051
                     if cur and H[-1][1] < cur["mid"] - 0.0099: self.pull(t, now); continue       # Kalshi dropped: the sportsbooks may follow
                 if self.open(t) or cur and "cut" in cur: continue
-                k = self.ok.get(t) if real else None; low = min(v, k[2] + v - k[1]) if k and now - k[0] < CHECK_OK_S and abs(v - k[1]) < 0.015 else v    # the checked books, moved along with the websocket
+                ck = self.ok.get(t) if real else None; low = min(v, ck[2] + v - ck[1]) if ck and now - ck[0] < CHECK_OK_S and abs(v - ck[1]) < 0.015 else v    # the checked books, moved along with the websocket
                 if cur and abs(b - cur["px"]) < 1e-9 and low - b - mf * b * (1 - b) >= KEEP: continue        # we are part of the best bid already
                 full = self.risk(real) - (cur["px"] * cur["n"] if cur else 0) + b > (MAX_REAL if real else MAX_RISK) or real and self.result(True) <= -LOSS_LIMIT
                 deep = DEEP if stage == "live" else 0.0
