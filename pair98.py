@@ -74,6 +74,9 @@ class Exchange:
             d = sum(float(f["count_fp"]) * float(f["yes_price_dollars"]) for f in F)
         return o["status"] == "resting", n, d, float(o["taker_fees_dollars"]) + float(o["maker_fees_dollars"])
     def markets(self, e): return self.r._get("/markets", {"event_ticker": e})["markets"]
+    def quote(self, t):
+        """(best bid, best ask) from the live order book. The market list can be ~10 s old, too slow to bid or sell on."""
+        o = self.r.top_of_book(t); return round(o["yes_bid"] or 0, 4), round(o["yes_ask"] or 0, 4)
     def maker_fee(self, e): return self.r._get("/series/" + e.split("-")[0])["series"].get("fee_type") != "quadratic"
     def live(self, e):
         for m in self.r._get("/milestones", {"related_event_ticker": e, "limit": 5}).get("milestones", []):
@@ -116,7 +119,8 @@ class Bot:
     def try_open(self, e):
         self.used.add(e); M = self.x.markets(e)
         if len(M) != 2 or any(m["status"] not in ("active", "open") for m in M): return
-        q = {m["ticker"]: (float(m.get("yes_bid_dollars") or 0), float(m.get("yes_ask_dollars") or 0)) for m in M}
+        if not FAV_LO - .1 <= max(float(m.get("yes_bid_dollars") or 0) for m in M) <= FAV_HI + .1: self.used.discard(e); return
+        q = {m["ticker"]: self.x.quote(m["ticker"]) for m in M}
         a = max(q, key=lambda t: q[t][0]); b = [t for t in q if t != a][0]
         if not FAV_LO <= q[a][0] <= FAV_HI or any(v[1] - v[0] > MAX_SPREAD + 1e-9 or v[0] <= 0 for v in q.values()) or not self.x.live(e):
             self.used.discard(e); return
@@ -138,8 +142,8 @@ class Bot:
         x, a, b, xi = self.x, g["a"], g["b"], g["xi"]
         M = {m["ticker"]: m for m in x.markets(e)}
         if any(m["status"] not in ("active", "open") for m in M.values()): return self.settle(e, g, M)
-        bid = {t: float(M[t].get("yes_bid_dollars") or 0) for t in (a, b)}; ask = {t: float(M[t].get("yes_ask_dollars") or 0) for t in (a, b)}
         if g["stage"] == "pair": return
+        Q = {t: x.quote(t) for t in (a, b)}; bid = {t: Q[t][0] for t in Q}; ask = {t: Q[t][1] for t in Q}
         q1, c1, f1 = self.totals(g["o1"])
         if g["stage"] == "open":
             stale = time.time() - g["t"] > OPEN_WAIT_S or not FAV_LO <= bid[a] <= FAV_HI or os.path.exists(STOPFILE)
