@@ -4,6 +4,8 @@ Waits with a 1-contract bid on a team at least ROOM under its devigged sportsboo
 has one), at Kalshi's best bid or 1c above it. Both teams of a game can have a bid. The bid is pulled as soon as the odds move so the
 room is under KEEP, when too few books have fresh prices, or just before the game starts. After a fill, the other team is
 bid only at a price that locks a profit; otherwise the contract is held to the end.
+Before a real bid, w.checked() asks when the books were really read: 3+ books read in the last 20 s must give the same answer. That is good for
+CHECK_OK_S while the websocket shows no change; any change comes over the websocket within about a second and is acted on at once.
 Live games: Kalshi often moves before the sportsbooks, so we only bid when Kalshi's price has been steady for CALM_S, and pull if it drops 1c.
 Real bids: post-only, 1 contract, expire by themselves after LIFE_S (a crash can not leave one behind). Client order ids start with "mm-";
 recover() finds any fill or leftover bid from the account itself. Limits: MAX_REAL dollars in open bets + bids, no new bids after LOSS_LIMIT
@@ -22,7 +24,8 @@ from odds_live import add, fee, find, log, rows
 from odds_scan import day, kalshi
 
 ROOM, KEEP, LOCK, LAG, MARK_S = 0.02, 0.01, 0.01, 1.0, 600
-AGE, BOOKS = {"upcoming": 300, "live": 20}, {"upcoming": 3, "live": 2}
+AGE, BOOKS = {"upcoming": 300, "live": 120}, {"upcoming": 3, "live": 3}   # websocket age = time since the price last changed
+CHECK_OK_S = 180
 MAX_REAL, LOSS_LIMIT, LIFE_S, CALM_S = 4.00, 2.00, 45, 10
 AHEAD_S, STOP_S, FAIR_LO, FAIR_HI, MAX_RISK = 12 * 3600, 120, 0.12, 0.88, 10.0
 FILLS, MARKS, STOPFILE = "data/mm_fills.csv", "data/mm_marks.csv", "data/mm_stop"
@@ -80,7 +83,7 @@ def price(v, P, bid, ask, mf, cost_other=None):
 class Bot:
     def __init__(self, x, feed):
         self.x, self.feed = x, feed; self.G, self.mf, self.Q, self.old = {}, {}, {}, []; self.looked, self.traded = {}, {}; self.n = dict(bids=0, pulled=0)
-        self.F = {y["ticker"]: y for y in rows(FILLS)}; self.M = {y["ticker"] for y in rows(MARKS)}; self.t_list = 0; self.mid = {}; self.odd = set()
+        self.F = {y["ticker"]: y for y in rows(FILLS)}; self.M = {y["ticker"] for y in rows(MARKS)}; self.t_list = 0; self.mid = {}; self.odd = set(); self.ok = {}; self.wait = {}
         if o.LIVE: self.recover()
     def refresh(self):
         def one(k):
@@ -105,6 +108,17 @@ class Bot:
             v, P = o.fair(f[0], f[1][m["ticker"]])
             if v is not None: out[m["ticker"]] = (v, P)
         return stage, out
+    def sure(self, e, t, v, px, args, now):
+        """price for a real bid once really-checked book prices agree, or None"""
+        k = self.ok.get(t)
+        if k and now - k[0] < CHECK_OK_S and abs(v - k[1]) < 0.005 and px <= k[2] + 1e-9: return px
+        if now < self.wait.get(t, 0): return None
+        self.wait[t] = now + 30; f = find(w.checked(SPORTS[self.G[e][0]]), {m["ticker"]: m["yes_sub_title"] or "" for m in self.G[e][1]})
+        if not f: return None
+        o.MAX_AGE, o.MIN_BOOKS = w.CHECK_AGE, BOOKS["live"]; z, P = o.fair(f[0], f[1][t])
+        p2 = price(z, P, *args) if z is not None else None
+        if p2 is None: return None
+        self.wait.pop(t); self.ok[t] = (now, v, p2); return min(px, p2)
     def risk(self, real): return sum(float(y["cost"]) for t, y in self.F.items() if t not in o.DONE and bool(y["order"]) == real) + sum(q["px"] * q["n"] for q in self.Q.values() if bool(q["oid"]) == real)
     def result(self, real): return sum(o.DONE[t] * float(y["n"]) - float(y["cost"]) for t, y in self.F.items() if t in o.DONE and bool(y["order"]) == real)
     def pull(self, t, now):
@@ -187,6 +201,8 @@ class Bot:
                 px = None if stop or full or hold and bool(hold["order"]) != real else price(v, P, b, a, mf, float(hold["cost"]) / float(hold["n"]) if hold else None)
                 if cur and (px is None or abs(px - cur["px"]) > 1e-9): self.pull(t, now); cur = self.Q.get(t)
                 if px is None or cur or not calm or t in self.F: continue
+                if real: px = self.sure(e, t, v, px, (b, a, mf, float(hold["cost"]) / float(hold["n"]) if hold else None), now)
+                if px is None: continue
                 n = float(hold["n"]) if hold else 1.0; xi = m.get("exchange_index") or 0; oid = self.x.bid(t, n, px, xi) if real else ""
                 if oid is None: continue                                        # rejected: the price moved, look again soon
                 self.Q[t] = dict(t=t, e=e, team=m["yes_sub_title"], stage=stage, px=px, v=v, at=now, mf=mf, lock=bool(hold), n=n, xi=xi, oid=oid, mid=(a + b) / 2); self.n["bids"] += 1
