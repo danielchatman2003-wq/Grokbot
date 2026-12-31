@@ -8,7 +8,12 @@ Waits to buy a little under fair and to sell a little over it, 1 contract, never
   stop    if the held contract is down 20c counting the fee, sell by taking
 Paper fills are strict: an order counts LAT after it is sent, starts behind everything shown at that price, and fills
 only when real Kalshi trades use up that line or trade through the price. A cancel also takes LAT.
-Four versions run side by side on the same data: weight on our math 70% or 30%, and 1c or 2c away from fair.
+Versions run side by side on the same data. The first four (math/market weight, 1c or 2c away) lost 1.9 to 4.7c a round
+trip in their first window; market-2c, the least bad, stays as the yardstick. Added after that:
+  spread       never sells for less than 1c over what it paid (the stop still applies)
+  wide         waits 5c away from fair, so it fills only on overshoots
+  wide-spread  both
+  flow         2c away, but takes the order off the side that Coinbase's last second or Kalshi's last 3 s of takers are pushing into
 usage: python3 btc_maker.py | --report
 """
 import asyncio, collections, csv, json, math, os, sys, time
@@ -18,7 +23,10 @@ from btc_value import Feed, phi, fair_value, fee_c
 from kalshi_client import KalshiREST, WS_URL
 
 HERE = os.path.dirname(os.path.abspath(__file__)); CSV = os.path.join(HERE, "data", "btcm_paper.csv")
-VERSIONS = {"math-1c": (0.7, 1.0), "math-2c": (0.7, 2.0), "market-1c": (0.3, 1.0), "market-2c": (0.3, 2.0)}
+VERSIONS = {"market-2c": (0.3, 2.0, False, False), "spread": (0.3, 2.0, True, False), "wide": (0.3, 5.0, False, False),      # weight on our math, cents
+            "wide-spread": (0.3, 5.0, True, False), "flow": (0.3, 2.0, False, True)}                                       # from fair, spread, flow
+OLD = ["math-1c", "math-2c", "market-1c"]
+FLOW_S, FLOW_SHARE, FLOW_MIN, FLOW_CB = 3.0, 0.65, 50, 0.5
 LAT, PULL_S, STOP_C, LO, HI = 0.15, 3.0, -20.0, 10, 90
 MAX_LEFT, MIN_LEFT, BRTI_LATE, CB_LATE, UPDATE_S = 870, 10, 2.5, 4.0, 300
 EPS = 1e-6
@@ -43,7 +51,7 @@ class Order:
 
 class Version:
     """One paper trader."""
-    def __init__(self, name, w, margin, out): self.name, self.w, self.m, self.out = name, w, margin, out; self.O = {True: None, False: None}; self.pos, self.cost, self.at, self.stop_at, self.pnl, self.n, self.won, self.fees = 0, 0.0, 0.0, None, 0.0, 0, 0, 0.0
+    def __init__(self, name, w, margin, out, spread=False, flow=False): self.name, self.w, self.m, self.out, self.spread, self.flow = name, w, margin, out, spread, flow; self.O = {True: None, False: None}; self.pos, self.cost, self.at, self.stop_at, self.pnl, self.n, self.won, self.fees = 0, 0.0, 0.0, None, 0.0, 0, 0, 0.0
     def cancel(self, buy, now):
         o = self.O[buy]
         if o and o.dead_at is None: o.dead_at = now + LAT
@@ -71,7 +79,7 @@ class Version:
         assert d == -self.pos
         g = self.pos * (px - self.cost) - fee; self.done(g, fee); self.out("close", self, px, g, fee, how, now); self.pos = 0; self.stop_at = None
     def done(self, g, fee): self.pnl += g; self.fees += fee; self.n += 1; self.won += g > EPS
-    def think(self, now, fair, book, quiet, left):
+    def think(self, now, fair, book, quiet, left, against=()):
         bb, ba = book.best()
         if self.pos and bb is not None and ba is not None:
             px = bb if self.pos > 0 else ba
@@ -82,9 +90,10 @@ class Version:
             want = None
             if fair is not None and not quiet and bb is not None and ba is not None and left > MIN_LEFT:
                 closing = self.pos == (-1 if buy else 1)
-                if closing or (self.pos == 0 and left <= MAX_LEFT):
+                if closing or (self.pos == 0 and left <= MAX_LEFT and not (self.flow and buy in against)):
                     m = 0.0 if closing else self.m
                     want = min(math.floor(fair - m + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(fair + m - EPS), math.floor(bb + EPS) + 1)
+                    if closing and self.spread: want = min(want, self.cost - 1) if buy else max(want, self.cost + 1)
                     lo, hi = (1, 99) if closing else (LO, HI)
                     if not lo <= want <= hi: want = None
             o = self.O[buy]
@@ -105,7 +114,7 @@ def settle_math(feed, live, K, close, left, v):
 class Maker:
     def __init__(self, rest, feed):
         self.r, self.feed, self.book, self.m, self.cb, self.cb_at, self.hist = rest, feed, Book(), None, None, 0.0, collections.deque()
-        self.cb_ref, self.seen_ts, self.quiet_until, self.why, self.V = None, 0.0, 0.0, "", [Version(n, w, g, self.out) for n, (w, g) in VERSIONS.items()]
+        self.cb_ref, self.seen_ts, self.quiet_until, self.why, self.V = None, 0.0, 0.0, "", [Version(n, w, g, self.out, sp, fl) for n, (w, g, sp, fl) in VERSIONS.items()]; self.taken = collections.deque()
         self.last_think = self.last_line = 0.0; self.last_update = time.time(); self.pending = []; self.info = {}; self.jumps = 0
     def out(self, kind, v, px, g, fee, how, now):
         left = self.close - now if self.m else 0
@@ -139,15 +148,28 @@ class Maker:
         if now - self.feed.ts > BRTI_LATE: self.quiet_until, self.why = now + 1, "BRTI late"
         elif now - self.cb_at > CB_LATE: self.quiet_until, self.why = now + 1, "Coinbase late"
         if self.book.ready and bb is not None and ba is not None: mid = (bb + ba) / 2; raw = self.fair_raw(now, mid)
-        quiet = now < self.quiet_until
+        quiet = now < self.quiet_until; against = self.against(now)
         for v in self.V:
             f = None if raw is None else v.w * raw + (1 - v.w) * mid; self.info[v.name] = f or 0
-            v.wake(now, self.book); v.think(now, f, self.book, quiet, left)
+            v.wake(now, self.book); v.think(now, f, self.book, quiet, left, against)
         if now - self.last_line >= 1:
             self.last_line = now; q = lambda o: "--" if not o else f"{o.px:.0f}"
             print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | market {bb}/{ba} | math {'--' if raw is None else format(raw, '.1f')} | BRTI {self.feed.live} strike {self.K} |",
                   f"{self.why if quiet else 'quoting'} |", " ".join(f"{v.name} {q(v.O[True])}/{q(v.O[False])} pos {v.pos:+d} {v.pnl:+.1f}c" for v in self.V), file=self.sec, flush=True)
         if now - self.last_update >= UPDATE_S: self.last_update = now; log("UPDATE " + self.score())
+    def against(self, now):
+        """sides (True = our buy) that the last moments are pushing into"""
+        while self.taken and self.taken[0][0] < now - FLOW_S: self.taken.popleft()
+        b = sum(n for _, n in self.taken if n > 0); a = -sum(n for _, n in self.taken if n < 0); out = set()
+        if a + b >= FLOW_MIN:
+            if a / (a + b) > FLOW_SHARE: out.add(True)
+            if b / (a + b) > FLOW_SHARE: out.add(False)
+        st = self.feed.stats(); old = next((p for t, p in self.hist if t >= now - 1.0), None)
+        if st and old is not None:
+            d, lim = self.cb - old, FLOW_CB * max(st[2], st[3]) / math.sqrt(20)
+            if d < -lim: out.add(True)
+            if d > lim: out.add(False)
+        return out
     def score(self): return " | ".join(f"{v.name}: {v.pnl:+.1f}c, {v.n} round trips, {v.won} won, holding {v.pos:+d}" for v in self.V)
     def on_msg(self, d, now):
         t, m = d.get("type"), d.get("msg", {})
@@ -156,7 +178,7 @@ class Maker:
             buy, k = self.book.delta(m); size = (self.book.b if buy else self.book.a).get(k, 0.0)
             for v in self.V: v.shown(buy, k, size)
         elif t == "trade":
-            px, n, tb = round(100 * float(m["yes_price_dollars"]), 2), float(m["count_fp"]), m["taker_side"] == "yes"
+            px, n, tb = round(100 * float(m["yes_price_dollars"]), 2), float(m["count_fp"]), m["taker_side"] == "yes"; self.taken.append((now, n if tb else -n))
             for v in self.V: v.wake(now, self.book); v.trade(now, px, n, tb)
         elif t == "error": raise RuntimeError(f"Kalshi feed error {str(m)[:120]}")
     # ---- loops
@@ -207,7 +229,7 @@ class Maker:
     async def run(self):
         self.sec = open(os.path.join(os.environ.get("BTCM_DIR", os.path.join(HERE, "data")), "btcm_seconds.log"), "a")
         asyncio.create_task(run_brti(self.r, self.feed)); asyncio.create_task(self.coinbase()); asyncio.create_task(self.history())
-        log("BTC maker starting on PAPER, 1 contract, four versions side by side")
+        log(f"BTC maker starting on PAPER, 1 contract, {len(VERSIONS)} versions side by side")
         while True:
             m = await asyncio.to_thread(self.r.current_btc15_market)
             if m and iso_ts(m["close_time"]) - time.time() > 15: await self.window(m)
@@ -215,9 +237,9 @@ class Maker:
 
 def report():
     R = list(csv.DictReader(open(CSV))) if os.path.exists(CSV) else []
-    for n in VERSIONS:
+    for n in list(VERSIONS) + OLD:
         X = [r for r in R if r["version"] == n]; P = [float(r["pnl_c"]) for r in X]; H = collections.Counter(r["how"] for r in X)
-        print(f"{n:10s} {len(P):4d} round trips, {sum(p > 0 for p in P)} won, total {sum(P):+.1f}c ({sum(P) / len(P) if P else 0:+.2f}c each), fees {sum(float(r['fee_c']) for r in X):.1f}c, windows {len({r['ticker'] for r in X})}, ended by {dict(H)}")
+        print(f"{n:11s} {len(P):4d} round trips, {sum(p > 0 for p in P)} won, total {sum(P):+.1f}c ({sum(P) / len(P) if P else 0:+.2f}c each), fees {sum(float(r['fee_c']) for r in X):.1f}c, windows {len({r['ticker'] for r in X})}, ended by {dict(H)}")
 
 if __name__ == "__main__":
     if "--report" in sys.argv: report(); sys.exit()
