@@ -19,7 +19,7 @@ import btc_mm_live as B
 from btc_maker import EPS, HI, LO, log
 from btc_value import Feed, fair_value, fee_c, STOP
 
-CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_M, SIZE = 2.0, 90, 60, 3.0, 2.0, 5.0, 1.15
+CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_M, SIZE = 2.0, 90, 60, 3.0, 2.0, 5.0, 1.05
 MAKER, QUOTE_S, SIDE, DROP_C, WIN_C = True, 30, "value", 4.0, 2.0
 LATE_S = 20                     # a window counts as full if the bot started no more than this many seconds into it
 class Finished(Exception): pass
@@ -88,8 +88,8 @@ class Taker(B.Live):
 
 def usual_move(P, t):
     """live volatility, new every second: dollars BTC's next-minute average usually lands from now. Takes the high-low range of each of the last 30 minutes
-    (counted back from this second); a minute's weight halves every HALF_M minutes. SIZE: fitted on how the first half of 760 windows really finished, checked on
-    the second half. P = {second: price}; None = too many holes"""
+    (counted back from this second); a minute's weight halves every HALF_M minutes. SIZE: 1.05 was closer than 1.15 to how
+    3,400 past windows really finished, in the older and the newest ones both; too high makes the losing side look cheap. P = {second: price}; None = too many holes"""
     v = w = n = 0.0
     for j in range(30):
         q = [P[s] for s in range(t - 60 * (j + 1), t - 60 * j + 1) if s in P]
