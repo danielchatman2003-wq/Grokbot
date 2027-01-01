@@ -10,7 +10,8 @@ How it differs from btc_maker.py, which lost in almost every window:
           signals say it is about to lose more than the cost of getting out
 Same strict paper fills as btc_maker.py (behind the whole line, real trades only), 1 contract, -20c stop.
 Versions: pro; pro-50ms and pro-10ms (the same bot if its orders reached Kalshi faster); pro-wide; no-futures (the same
-bot with the futures taken out); old-2c (the old bot, as the yardstick).
+bot with the futures taken out); pro-hold (for 15 s after a fill it only sells for 1c or more over cost, unless the
+signals or the stop say get out); old-2c (the old bot, as the yardstick).
 usage: python3 btc_mm.py | --report | --fit recording.pkl
 """
 import asyncio, bisect, collections, csv, json, math, os, pickle, sys, time
@@ -29,7 +30,8 @@ N = NormalDist()
 # one look at everything; the recorder writes the same columns
 COLS = "t left strike pb pa pbs pas pbn pan pbw paw pf cb cbf br kb ka kbs kas kbn kan kbw kaw kf".split(); C = {k: i for i, k in enumerate(COLS)}
 #             name        latency  width k  futures
-PRO = {"pro": (0.15, 0.7, True), "pro-50ms": (0.05, 0.7, True), "pro-10ms": (0.01, 0.7, True), "pro-wide": (0.15, 1.2, True), "no-futures": (0.15, 0.7, False)}
+PRO = {"pro": (0.15, 0.7, True), "pro-50ms": (0.05, 0.7, True), "pro-10ms": (0.01, 0.7, True), "pro-wide": (0.15, 1.2, True), "no-futures": (0.15, 0.7, False),
+       "pro-hold": (0.15, 0.7, True, 15.0)}                                                                              # no sale below cost + 1c in the first 15 s
 
 class Signals:
     """Features in cents (or -1..1), from looks 50 ms apart. The same code runs for the fit and live."""
@@ -65,7 +67,7 @@ class Signals:
         d = [(b - a) ** 2 for a, b in zip(M, M[3:])]; return math.sqrt(sum(d) / len(d)) if len(d) >= 5 else None
 
 class Pro(Version):
-    def __init__(self, name, out, lat, k, fut): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut = lat, k, fut; self.scratch = False
+    def __init__(self, name, out, lat, k, fut, hold=0.0): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold = lat, k, fut, hold; self.scratch = False
     def cancel(self, buy, now):
         o = self.O[buy]
         if o and o.dead_at is None: o.dead_at = now + self.lat
@@ -84,6 +86,7 @@ class Pro(Version):
                 if closing or (self.pos == 0 and left <= MAX_LEFT and (sig > -LEAN_C if buy else sig < LEAN_C)):
                     m = 0.0 if closing else min(max(1.0 + self.k * speed, 2.0), 15.0)
                     want = min(math.floor(fair - m + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(fair + m - EPS), math.floor(bb + EPS) + 1)
+                    if closing and now - self.at < self.hold: want = min(want, self.cost - 1) if buy else max(want, self.cost + 1)
                     lo, hi = (1, 99) if closing else (LO, HI)
                     if not lo <= want <= hi: want = None
             o = self.O[buy]
