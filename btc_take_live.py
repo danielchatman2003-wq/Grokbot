@@ -1,6 +1,7 @@
 """REAL MONEY, Kalshi KXBTC15M: buy first by TAKING, then sell with a waiting limit order. 1 contract.
 
-in    BTC (our own benchmark) is past the price to beat and still moving that way over the last minute: take that side at once, no waiting
+fair  the chance BTC ends over the price to beat: our own benchmark, how much BTC usually moves, and the time left
+in    Kalshi sells Yes EDGE_C or more under fair: take Yes. It buys Yes EDGE_C or more over fair: take No. No waiting
 out   the moment it is bought, a limit sell goes up one spread over what we paid (fees not counted, the user handles those); it stays there
 else  down 20c counting fees: sell at the market. Under 60 s left: sell at the market. No new buy in the last 90 s
 Limits and safety are btc_mm_live.py's: session stop -$3.00, cash floor $2.00, halt + STOP_TRADING on anything unexpected.
@@ -12,20 +13,21 @@ import btc_maker as O
 import btc_mm as M
 import btc_mm_live as B
 from btc_maker import EPS, HI, LO, STOP_C, log
-from btc_value import Feed, fee_c, STOP
+from btc_value import Feed, fair_value, fee_c, STOP
 
-CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S = 2.0, 90, 60
+CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C = 2.0, 90, 60, 3.0
 class Finished(Exception): pass
 
 class Taker(B.Live):
-    def __init__(self, net): super().__init__(net); self.trend, self.armed, self.buying, self.next_buy, self.gap = "any", False, False, 0.0, 1.0
+    def __init__(self, net): super().__init__(net); self.armed, self.buying, self.next_buy, self.gap, self.fair = False, False, 0.0, 1.0, None
     def target(self):
         """one spread better than what we paid (the spread when we bought, 1c at least). Fees are left out on purpose: the user's call"""
         return float(min(math.ceil(self.cost + self.gap - EPS), 99) if self.pos > 0 else max(math.floor(self.cost - self.gap + EPS), 1))
     async def enter(self, d, t, px):
-        """take 1 contract now, paying at most 1c past the best price; whatever doesn't fill at once is gone"""
+        """take 1 contract now at px or better; whatever doesn't fill at once is gone"""
+        f = self.fair
         try:
-            b = {"ticker": t, "client_order_id": B.TAG + str(uuid.uuid4()), "side": "bid" if d > 0 else "ask", "count": f"{B.SIZE:.2f}", "price": f"{min(max(px + d, 1), 99) / 100:.4f}", "time_in_force": "immediate_or_cancel",
+            b = {"ticker": t, "client_order_id": B.TAG + str(uuid.uuid4()), "side": "bid" if d > 0 else "ask", "count": f"{B.SIZE:.2f}", "price": f"{px / 100:.4f}", "time_in_force": "immediate_or_cancel",
                  "self_trade_prevention_type": "taker_at_cross", "exchange_index": self.xi}
             try: st, r, dt = await self.call(self.net.send, "POST", "/portfolio/events/orders", b)
             except Exception as e: raise B.Halt(f"no answer to a buy ({type(e).__name__})")
@@ -33,7 +35,7 @@ class Taker(B.Live):
             if st == 429: return
             if st >= 300: raise B.Halt(f"buy rejected: {st} {json.dumps(r)[:160]}")
             self.early.pop(r["order_id"], None); k = float(r.get("fill_count") or 0)
-            if k >= 0.005: self.change(d * k, 100 * float(r["average_fill_price"]), 100 * k * float(r.get("average_fee_paid") or 0), f"took {'Yes' if d > 0 else 'No'}, seen at {px:.0f}c, {1000 * dt:.0f} ms")
+            if k >= 0.005: self.change(d * k, 100 * float(r["average_fill_price"]), 100 * k * float(r.get("average_fee_paid") or 0), f"took {'Yes' if d > 0 else 'No'}, fair {f:.1f}c, {1000 * dt:.0f} ms")
             else: log(f"LIVE missed: the {px:.0f}c price was gone")
         finally: self.buying = False
     def think(self, now, mid, sig, speed, book, quiet, left):
@@ -54,12 +56,20 @@ class Taker(B.Live):
             elif o and not o.want_cancel and (d * (o.px - w) > 1 + EPS and d * (px - o.px) < -1 or abs(o.n - o.got() - q) > 0.005 and o.state == "resting"): self.drop(buy)
             return
         if any(self.S.values()): self.drop(True); self.drop(False); return
-        if not self.armed or quiet or not self.fills_ok or now < self.next_buy or not LAST_S < left <= 899 or not self.dirn: return
-        px = ba if self.dirn > 0 else bb
-        if LO <= px <= HI: self.buying = True; self.gap = max(1.0, ba - bb); self.go(self.enter(self.dirn, self.t, px))
+        if not self.armed or quiet or not self.fills_ok or now < self.next_buy or not LAST_S < left <= 899 or self.fair is None: return
+        d = 1 if self.fair - ba >= EDGE_C - EPS else -1 if bb - self.fair >= EDGE_C - EPS else 0; px = ba if d > 0 else bb
+        if not d or not LO <= px <= HI: return
+        lim = min(px + 1, math.floor(self.fair - EDGE_C + EPS)) if d > 0 else max(px - 1, math.ceil(self.fair + EDGE_C - EPS))      # up to 1c worse, while it still has the edge
+        self.buying = True; self.gap = max(1.0, ba - bb); self.go(self.enter(d, self.t, float(max(lim, px) if d > 0 else min(lim, px))))
 
 class TakeMM(B.LiveMM):
-    def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows
+    def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows; self.said = 0.0; self.flog = open(os.path.join(B.HERE, "data", "btctake_fair.log"), "a")
+    def think(self, now):
+        st, px, left = self.feed.stats(), self.btc(now), self.close - now; L = self.L
+        L.fair = fair_value(px, st[1], st[2], st[3], self.K, left, 0.0)["raw"] if st and px and left > FLAT_S else None
+        super().think(now)
+        if now - self.said >= 1 and L.fair is not None and self.book.ready:
+            self.said = now; bb, ba = self.book.best(); print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | fair {L.fair:.1f} | market {bb}/{ba} | BTC {px - self.K:+.1f} from the price to beat | holding {L.pos:+g}", file=self.flog, flush=True)
     async def window(self, m):
         full = B.iso_ts(m["close_time"]) - 900 >= self.t0 - 3; self.L.armed = full
         log(f"LIVE window {m['ticker'][-15:]}: " + (f"trading it from the start, price to beat {m['floor_strike']}" if full else "already started, only watching; trading starts with the next one"))
