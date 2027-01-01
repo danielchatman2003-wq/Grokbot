@@ -11,7 +11,7 @@ How it differs from btc_maker.py, which lost in almost every window:
 Same strict paper fills as btc_maker.py (behind the whole line, real trades only), 1 contract, -20c stop.
 Versions: pro; pro-50ms and pro-10ms (the same bot if its orders reached Kalshi faster); pro-wide; no-futures (the same
 bot with the futures taken out); pro-hold (for 15 s after a fill it only sells for 1c or more over cost, unless the
-signals or the stop say get out); old-2c (the old bot, as the yardstick).
+signals or the stop say get out); live-twin (pro-hold, no new order in the last 90 s, out by 60 s: what btc_mm_live.py does); old-2c (the old bot, as the yardstick).
 usage: python3 btc_mm.py | --report | --fit recording.pkl
 """
 import asyncio, bisect, collections, csv, json, math, os, pickle, sys, time
@@ -31,7 +31,7 @@ N = NormalDist()
 COLS = "t left strike pb pa pbs pas pbn pan pbw paw pf cb cbf br kb ka kbs kas kbn kan kbw kaw kf".split(); C = {k: i for i, k in enumerate(COLS)}
 #             name        latency  width k  futures
 PRO = {"pro": (0.15, 0.7, True), "pro-50ms": (0.05, 0.7, True), "pro-10ms": (0.01, 0.7, True), "pro-wide": (0.15, 1.2, True), "no-futures": (0.15, 0.7, False),
-       "pro-hold": (0.15, 0.7, True, 15.0)}                                                                              # no sale below cost + 1c in the first 15 s
+       "pro-hold": (0.15, 0.7, True, 15.0), "live-twin": (0.15, 0.7, True, 15.0, 90)}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
 
 class Signals:
     """Features in cents (or -1..1), from looks 50 ms apart. The same code runs for the fit and live."""
@@ -67,28 +67,37 @@ class Signals:
         d = [(b - a) ** 2 for a, b in zip(M, M[3:])]; return math.sqrt(sum(d) / len(d)) if len(d) >= 5 else None
 
 class Pro(Version):
-    def __init__(self, name, out, lat, k, fut, hold=0.0): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold = lat, k, fut, hold; self.scratch = False
+    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last = lat, k, fut, hold, last; self.scratch = False
     def cancel(self, buy, now):
         o = self.O[buy]
         if o and o.dead_at is None: o.dead_at = now + self.lat
+    def bail(self, now, px, give, sig, quiet, left):
+        """get out now by taking? px = what the market pays, give = what taking costs against the middle"""
+        d = 1 if self.pos > 0 else -1
+        if d * (px - self.cost) - fee_c(px) <= STOP_C: return "stop"
+        if self.last and left < self.last - 30: return "late"
+        if sig is not None and not quiet and -d * sig > give + SCRATCH_C: return "signal"
+    def want(self, buy, now, mid, sig, speed, bb, ba, quiet, left):
+        """price for our waiting order on this side, or None"""
+        if bb is None or ba is None or sig is None or speed is None or quiet or left <= MIN_LEFT: return None
+        closing = self.pos < 0 if buy else self.pos > 0; fair = mid + sig
+        if not closing and (self.pos or left > MAX_LEFT or left <= self.last or (sig <= -LEAN_C if buy else sig >= LEAN_C)): return None
+        m = 0.0 if closing else min(max(1.0 + self.k * speed, 2.0), 15.0)
+        w = min(math.floor(fair - m + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(fair + m - EPS), math.floor(bb + EPS) + 1)
+        if closing and now - self.at < self.hold: w = min(w, self.cost - 1) if buy else max(w, self.cost + 1)
+        lo, hi = (1, 99) if closing else (LO, HI)
+        return w if lo <= w <= hi else None
     def think(self, now, mid, sig, speed, book, quiet, left):
         bb, ba = book.best(); ok = bb is not None and ba is not None
         if self.pos and ok:
             px = bb if self.pos > 0 else ba; give = self.pos * (mid - px) + fee_c(px)
             if self.stop_at is not None:
                 if now >= self.stop_at: self.cancel(True, now); self.cancel(False, now); self.fill(now, -self.pos, px, fee_c(px), "signal" if self.scratch else "stop"); return
-            elif self.pos * (px - self.cost) - fee_c(px) <= STOP_C: self.stop_at, self.scratch = now + self.lat, False
-            elif sig is not None and not quiet and -self.pos * sig > give + SCRATCH_C: self.stop_at, self.scratch = now + self.lat, True
+            else:
+                why = self.bail(now, px, give, sig, quiet, left)
+                if why: self.stop_at, self.scratch = now + self.lat, why != "stop"
         for buy in (True, False):
-            want = None
-            if ok and sig is not None and speed is not None and not quiet and left > MIN_LEFT:
-                closing = self.pos == (-1 if buy else 1); fair = mid + sig
-                if closing or (self.pos == 0 and left <= MAX_LEFT and (sig > -LEAN_C if buy else sig < LEAN_C)):
-                    m = 0.0 if closing else min(max(1.0 + self.k * speed, 2.0), 15.0)
-                    want = min(math.floor(fair - m + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(fair + m - EPS), math.floor(bb + EPS) + 1)
-                    if closing and now - self.at < self.hold: want = min(want, self.cost - 1) if buy else max(want, self.cost + 1)
-                    lo, hi = (1, 99) if closing else (LO, HI)
-                    if not lo <= want <= hi: want = None
+            want = self.want(buy, now, mid, sig, speed, bb, ba, quiet, left)
             o = self.O[buy]
             if o is None:
                 if want is not None: self.O[buy] = o = Order(buy, float(want), now); o.live_at = now + self.lat
@@ -129,6 +138,7 @@ class MM(O.Maker):
             F = self.sig.features(r)
             if F:
                 for f in s: s[f] = sum(w * F[k] for k, w in self.W["futures" if f else "no_futures"].items())
+        self.late = late; self.now_look = None if r is None else {"mid": mid, "sig": s[True]}            # for btc_mm_live.py
         for v in self.V:
             v.wake(now, self.book)
             if v is self.old:
