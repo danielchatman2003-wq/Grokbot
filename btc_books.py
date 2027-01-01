@@ -78,7 +78,7 @@ class Books:
         while True:
             k = self.K[x]
             try:
-                async with websockets.connect(u, ping_interval=20, max_size=None, max_queue=None) as ws:
+                async with websockets.connect(u, ping_interval=None if x == "lmax" else 20, max_size=None, max_queue=None) as ws:
                     k.b, k.a = {}, {}
                     if sub: await ws.send(json.dumps(sub))
                     async for raw in ws:
