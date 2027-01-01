@@ -2,8 +2,8 @@
 
 fair  the chance BTC ends over the price to beat: BTC now (half our own benchmark, half Kalshi's BTC futures, both lined up with the real index),
       how much BTC usually moves, and the time left. On recorded data each told about half of the real index's next 1-3 seconds
-in    Kalshi sells Yes EDGE_C or more under fair: take Yes. It buys Yes EDGE_C or more over fair: take No. No waiting,
-      but not while the futures moved PUSH_USD or more against that side in the last PUSH_S (our benchmark is about a second behind them)
+in    Kalshi sells Yes EDGE_C or more under fair: take Yes. It buys Yes EDGE_C or more over fair: take No. No waiting.
+      It has to be true with our benchmark alone AND with the futures alone: if one is late, the other says so. A real overshoot still passes
 out   the moment it is bought, a limit sell goes up one spread over what we paid (fees not counted, the user handles those); it stays there
 else  down 20c counting fees: sell at the market. Under 60 s left: sell at the market. No new buy in the last 90 s
 Limits and safety are btc_mm_live.py's: session stop -$3.00, cash floor $2.00, halt + STOP_TRADING on anything unexpected.
@@ -17,11 +17,11 @@ import btc_mm_live as B
 from btc_maker import EPS, HI, LO, STOP_C, log
 from btc_value import Feed, fair_value, fee_c, STOP
 
-CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_USD, PUSH_S = 2.0, 90, 60, 3.0, 3.0, 2.0
+CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S = 2.0, 90, 60, 3.0, 2.0
 class Finished(Exception): pass
 
 class Taker(B.Live):
-    def __init__(self, net): super().__init__(net); self.armed, self.buying, self.next_buy, self.gap, self.fair, self.push = False, False, 0.0, 1.0, None, 0.0
+    def __init__(self, net): super().__init__(net); self.armed, self.buying, self.next_buy, self.gap, self.fair, self.low, self.high, self.push = False, False, 0.0, 1.0, None, None, None, 0.0
     def target(self):
         """one spread better than what we paid (the spread when we bought, 1c at least). Fees are left out on purpose: the user's call"""
         return float(min(math.ceil(self.cost + self.gap - EPS), 99) if self.pos > 0 else max(math.floor(self.cost - self.gap + EPS), 1))
@@ -59,9 +59,10 @@ class Taker(B.Live):
             return
         if any(self.S.values()): self.drop(True); self.drop(False); return
         if not self.armed or quiet or not self.fills_ok or now < self.next_buy or not LAST_S < left <= 899 or self.fair is None: return
-        d = 1 if self.fair - ba >= EDGE_C - EPS else -1 if bb - self.fair >= EDGE_C - EPS else 0; px = ba if d > 0 else bb
-        if not d or not LO <= px <= HI or d * self.push <= -PUSH_USD + EPS: return
-        lim = min(px + 1, math.floor(self.fair - EDGE_C + EPS)) if d > 0 else max(px - 1, math.ceil(self.fair + EDGE_C - EPS))      # up to 1c worse, while it still has the edge
+        lo, hi = self.low, self.high                                                                  # Yes's worth by the lower and the higher of the two
+        d = 1 if lo - ba >= EDGE_C - EPS else -1 if bb - hi >= EDGE_C - EPS else 0; px = ba if d > 0 else bb
+        if not d or not LO <= px <= HI: return
+        lim = min(px + 1, math.floor(lo - EDGE_C + EPS)) if d > 0 else max(px - 1, math.ceil(hi + EDGE_C - EPS))      # up to 1c worse, while it still has the edge
         self.buying = True; self.gap = max(1.0, ba - bb); self.go(self.enter(d, self.t, float(max(lim, px) if d > 0 else min(lim, px))))
 
 class TakeMM(B.LiveMM):
@@ -79,10 +80,11 @@ class TakeMM(B.LiveMM):
         return f - self.fgap
     def think(self, now):
         st, us, left = self.feed.stats(), self.btc(now), self.close - now; L = self.L; fu = self.futures_btc(now); px = (us + fu) / 2 if us and fu else us
-        L.fair = fair_value(px, st[1], st[2], st[3], self.K, left, 0.0)["raw"] if st and px and left > FLAT_S else None
+        F = [fair_value(x, st[1], st[2], st[3], self.K, left, 0.0)["raw"] for x in (px, us, fu or us)] if st and px and left > FLAT_S else None
+        L.fair, L.low, L.high = (F[0], min(F), max(F)) if F else (None, None, None)
         super().think(now)
         if now - self.said >= 1 and L.fair is not None and self.book.ready:
-            self.said = now; bb, ba = self.book.best(); print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | fair {L.fair:.1f} | market {bb}/{ba} | BTC {px - self.K:+.1f} from the price to beat (ours {us - self.K:+.1f}, futures {f'{fu - self.K:+.1f}' if fu else '--'}), futures moved {L.push:+.1f} | holding {L.pos:+g}", file=self.flog, flush=True)
+            self.said = now; bb, ba = self.book.best(); print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | fair {L.fair:.1f} ({L.low:.1f} to {L.high:.1f}) | market {bb}/{ba} | BTC {px - self.K:+.1f} from the price to beat (ours {us - self.K:+.1f}, futures {f'{fu - self.K:+.1f}' if fu else '--'}), futures moved {L.push:+.1f} | holding {L.pos:+g}", file=self.flog, flush=True)
     async def window(self, m):
         full = B.iso_ts(m["close_time"]) - 900 >= self.t0 - 3; self.L.armed = full
         log(f"LIVE window {m['ticker'][-15:]}: " + (f"trading it from the start, price to beat {m['floor_strike']}" if full else "already started, only watching; trading starts with the next one"))
