@@ -1,5 +1,5 @@
 """REAL MONEY, Kalshi KXBTC15M: buy once, then a 40c stop or settlement, 1 contract. The rule is btc_hold.want(): one waiting limit order (post-only, no fee) per
-window, on the favorite, 3c or more under our fair value, from 1 minute in until 2 minutes before the end. Once it
+window, on the favorite, 2c or more under our fair value, from 1 minute in until 2 minutes before the end. Once it
 fills: a market sell if it can only be sold DROP_C or more under what was paid (a jump can go past that), else Kalshi pays 100c or 0c (TAKE_ON: also a sell at 90c). Never a second buy in the same window.
 Limits and safety are btc_mm_live.py's: the session stop is the user's loss limit, cash floor $2.00, halt + STOP_TRADING on anything unexpected. Turning the bot off in the middle
 of a window, or a halt, sells what it holds at the market.
@@ -50,6 +50,7 @@ def limit():
     return json.load(open(LIMIT))["floor_c"] if os.path.exists(LIMIT) else 100 * B.SESSION_STOP
 
 class HoldLive(TakeMM):
+    PULL = True
     def think(self, now):
         super().think(now)
         if self.now_look is None and self.book.ready: self.L.left = self.close - now; self.L.stop(now, self.book, self.close - now)      # another feed is down: the stop still works

@@ -12,6 +12,7 @@ Limits and safety are btc_mm_live.py's: session stop -$3.00, cash floor $2.00, h
 Trades --windows full windows (default 1), from the start of the next one, then ends with STOP_TRADING on.
 usage: python3 btc_take_live.py --live [--windows N] [--now] | --report
 """
+from statistics import NormalDist
 import asyncio, collections, csv, json, math, os, sys, time, uuid
 import btc_maker as O
 import btc_mm as M
@@ -101,8 +102,30 @@ def worth(btc, vol, strike, left):
     made the fair value worse in both halves of 760 finished windows"""
     return fair_value(btc, btc, vol, vol, strike, left, 0.0)["raw"]
 
+def kalshi_move(btc, strike, mid, left):
+    """the usual move Kalshi's own price works out to, squared; None when BTC is too near the strike or on the other side of it to tell"""
+    if not (1 <= mid <= 99 and left > 60): return None
+    z = NormalDist().inv_cdf(mid / 100); x = btc - strike
+    return 20 * (x / z) ** 2 / (left - 40) if abs(z) > 0.25 and x * z > 0 else None
+
+KFILE = os.path.join(B.HERE, "data", "btc_kalshi_move.json")
 class TakeMM(B.LiveMM):
-    def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows; self.said = 0.0; self.vat, self.vol = 0, None; self.fgap = None; self.fat = 0.0; self.fh = collections.deque(); self.flog = open(os.path.join(B.HERE, "data", "btctake_fair.log"), "a")
+    PULL, kv, kmin = False, None, None      # PULL: pull our usual move halfway (in log terms) to the one Kalshi has been using, so one big drop doesn't swell it for long
+    def seed(self):
+        try: d = json.load(open(KFILE)); self.kv = d["v"] if time.time() - d["at"] < 7200 else None
+        except (OSError, ValueError, KeyError): self.kv = None
+    def pulled(self, v): return math.sqrt(v * math.sqrt(self.kv)) if self.PULL and v and self.kv else v
+    def look(self, px, left):
+        """once a minute, as in the past-window test: each look at Kalshi's price counts 40%, all the earlier ones 60%"""
+        k = int(left // 60)
+        if not self.PULL or not px or k == self.kmin or not self.book.ready or not 1 <= k <= 13: return
+        bb, ba = self.book.best()
+        if bb is None or ba is None: return
+        self.kmin = k; x = kalshi_move(px, self.K, (bb + ba) / 2, left)
+        if x:
+            self.kv = x if self.kv is None else math.exp(0.6 * math.log(self.kv) + 0.4 * math.log(x))
+            tmp = KFILE + f".{os.getpid()}"; json.dump(dict(v=self.kv, at=time.time()), open(tmp, "w")); os.replace(tmp, KFILE)
+    def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows; self.seed(); self.said = 0.0; self.vat, self.vol = 0, None; self.fgap = None; self.fat = 0.0; self.fh = collections.deque(); self.flog = open(os.path.join(B.HERE, "data", "btctake_fair.log"), "a")
     def futures_btc(self, now):
         """BTC as Kalshi's futures have it, lined up with the real index over the last minute or so; None = no fresh futures. Also keeps their last PUSH_S move"""
         b, a = self.P["bid"], self.P["ask"]; L = self.L; L.push = 0.0
@@ -116,9 +139,10 @@ class TakeMM(B.LiveMM):
         return f - self.fgap
     def think(self, now):
         st, us, left = self.feed.stats(), self.btc(now), self.close - now; L = self.L; fu = self.futures_btc(now); px = (us + fu) / 2 if us and fu else us
-        if int(self.feed.ts) != self.vat: self.vat = int(self.feed.ts); self.vol = usual_move(dict(self.feed.P), self.vat)
+        if int(self.feed.ts) != self.vat: self.vat = int(self.feed.ts); self.vol = self.pulled(usual_move(dict(self.feed.P), self.vat))
         F = [worth(x, self.vol, self.K, left) for x in (px, us, fu or us)] if st and self.vol and px and left > FLAT_S else None
         L.fair, L.low, L.high = (F[0], min(F), max(F)) if F else (None, None, None)
+        if F: self.look(px, left)
         super().think(now)
         if now - self.said >= 1 and L.fair is not None and self.book.ready:
             self.said = now; bb, ba = self.book.best(); print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | fair {L.fair:.1f} ({L.low:.1f} to {L.high:.1f}) | market {bb}/{ba} | BTC {px - self.K:+.1f} from the price to beat (ours {us - self.K:+.1f}, futures {f'{fu - self.K:+.1f}' if fu else '--'}), futures moved {L.push:+.1f} | usual move ${self.vol:.1f} | holding {L.pos:+g}", file=self.flog, flush=True)

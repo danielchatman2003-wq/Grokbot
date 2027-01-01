@@ -9,8 +9,8 @@ Two traders follow the same rule side by side, to see which way of getting in is
   wait   a waiting limit order EDGE_C under fair value, moved with it, no fee. Fills are strict: it counts LAT after it is sent, stands behind everything
          shown at its price, and fills only when real trades use up that line or go through it
   now    buys at the asking price, with the fee, when the side is EDGE_C under fair value
-Fair value is btc_take_live.py's. On 3,408 past windows the favorite, 3c or more under fair value and bought at the asking price, won 67%: +2.4c a trade before the
-fee, +0.8c (+-1.0) after it. Either side: +1.4c and -0.1c.
+Fair value is btc_take_live.py's. On 3,408 past windows the favorite, 2c or more under fair value and bought at the asking price: +2.3c (+-0.9) a trade before the
+fee, in 76% of windows, +1.3c with a 40c stop. Either side: +1.4c and -0.1c.
 usage: python3 btc_hold.py [--minutes N] | --report
 """
 import asyncio, json, math, os, sys, time, types
@@ -22,7 +22,7 @@ from btc_take_live import TakeMM, usual_move, worth
 from btc_value import Feed, fee_c
 from kalshi_client import KalshiREST
 
-BETS = os.path.join(B.HERE, "data", "btchold_bets.json"); EDGE_C, FIRST_S, LAST_S, BTC_SIDE, FAVORITE = 3.0, 840, 120, False, True
+BETS = os.path.join(B.HERE, "data", "btchold_bets.json"); EDGE_C, FIRST_S, LAST_S, BTC_SIDE, FAVORITE = 2.0, 840, 120, False, True
 
 def load(): return json.load(open(BETS)) if os.path.exists(BETS) else []
 def save(X):
@@ -77,7 +77,9 @@ class Trader(O.Version):
         if w and not any(self.O.values()): self.O[w[0]] = O.Order(w[0], w[1], now)
 
 class HoldMM(TakeMM):
+    PULL = True
     def __init__(self, rest, feed, weights):
+        self.seed()
         B.LiveMM.__init__(self, rest, feed, weights, types.SimpleNamespace(push=0.0)); self.bets = load(); self.T = [Trader(n, self.bets) for n in ("wait", "now")]
         self.fgap, self.fat, self.fh, self.vat, self.vol, self.said = None, 0.0, O.collections.deque(), 0, None, 0.0; self.flog = open(os.path.join(B.HERE, "data", "btchold_fair.log"), "a")
     def on_msg(self, d, now):
@@ -89,9 +91,10 @@ class HoldMM(TakeMM):
             for v in self.T: v.wake(now, self.book); v.trade(now, round(100 * float(m["yes_price_dollars"]), 2), float(m["count_fp"]), m["taker_side"] == "yes")
     def think(self, now):
         M.MM.think(self, now); st, us, fu, left = self.feed.stats(), self.btc(now), self.futures_btc(now), self.close - now; px = (us + fu) / 2 if us and fu else us
-        if int(self.feed.ts) != self.vat: self.vat = int(self.feed.ts); self.vol = usual_move(dict(self.feed.P), self.vat)
+        if int(self.feed.ts) != self.vat: self.vat = int(self.feed.ts); self.vol = self.pulled(usual_move(dict(self.feed.P), self.vat))
         F = [worth(x, self.vol, self.K, left) for x in (px, us, fu or us)] if st and self.vol and px and left > 60 else None
         f, lo, hi = (F[0], min(F), max(F)) if F else (None, None, None)
+        if F: self.look(px, left)
         for v in self.T: v.think(now, f, lo, hi, self.book, bool(self.late) or not self.book.ready, left)
         if F and now - self.said >= 1 and self.book.ready:
             self.said = now; bb, ba = self.book.best(); o = [x for x in self.T[0].O.values() if x]; w = f"{'Yes' if o[0].buy else 'No'} at {o[0].px if o[0].buy else 100 - o[0].px:.0f}c" if o else "nothing"
