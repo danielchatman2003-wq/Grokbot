@@ -1,13 +1,14 @@
 """Kalshi KXBTC15M, buy once and hold to settlement. PAPER ONLY: this file never builds the order sender, so it cannot place an order.
 
 One buy per window, 1 contract, no stop and no target. What may be bought:
-  side   the side BTC is on of the price to beat, and only while Kalshi has it under our fair value (by our benchmark and by the futures both)
+  side   whichever side Kalshi has under our fair value (by our benchmark and by the futures both), above or below 50c (the user's rule).
+         With BTC_SIDE on, only if BTC is also on that side of the price to beat
   when   from 1 minute into the window until 2 minutes before the end, price 10c to 90c
 Two traders follow the same rule side by side, to see which way of getting in is better:
   wait   a waiting limit order EDGE_C under fair value, moved with it, no fee. Fills are strict: it counts LAT after it is sent, stands behind everything
          shown at its price, and fills only when real trades use up that line or go through it
   now    buys at the asking price, with the fee, when the side is EDGE_C under fair value
-Fair value is btc_take_live.py's. On 3,400 past windows buying at the asking price this way won 65%, +1.8c a trade before the fee and +0.2c after it.
+Fair value is btc_take_live.py's. On 3,400 past windows buying at the asking price made +1.4c a trade before the fee and -0.1c after it (BTC_SIDE on: +1.8c and +0.2c).
 usage: python3 btc_hold.py [--minutes N] | --report
 """
 import asyncio, json, math, os, sys, time, types
@@ -19,19 +20,24 @@ from btc_take_live import TakeMM, usual_move, worth
 from btc_value import Feed, fee_c
 from kalshi_client import KalshiREST
 
-BETS = os.path.join(B.HERE, "data", "btchold_bets.json"); EDGE_C, FIRST_S, LAST_S = 3.0, 840, 120
+BETS = os.path.join(B.HERE, "data", "btchold_bets.json"); EDGE_C, FIRST_S, LAST_S, BTC_SIDE = 3.0, 840, 120, False
 
 def load(): return json.load(open(BETS)) if os.path.exists(BETS) else []
 def save(X):
     with open(BETS + ".new", "w") as f: json.dump(X, f, indent=0)
     os.replace(BETS + ".new", BETS)
 
+def cheap(low, high, mid):
+    """1 = Yes is under our fair value at Kalshi's middle price, -1 = No is, 0 = neither or our two prices disagree"""
+    if low > mid + EPS and (not BTC_SIDE or low > 50 + EPS): return 1
+    return -1 if high < mid - EPS and (not BTC_SIDE or high < 50 - EPS) else 0
+
 def want(low, high, bb, ba, left):
     """the one waiting order the rule asks for: (buy Yes?, price in Yes cents), or None. Selling Yes is buying No"""
     if None in (low, high, bb, ba) or not LAST_S <= left <= FIRST_S: return None
-    mid = (bb + ba) / 2
-    if low > max(50, mid) + EPS: w = float(min(math.floor(low - EDGE_C + EPS), math.ceil(ba - EPS) - 1)); return (True, w) if LO <= w <= HI else None
-    if high < min(50, mid) - EPS: w = float(max(math.ceil(high + EDGE_C - EPS), math.floor(bb + EPS) + 1)); return (False, w) if LO <= 100 - w <= HI else None
+    d = cheap(low, high, (bb + ba) / 2)
+    if d > 0: w = float(min(math.floor(low - EDGE_C + EPS), math.ceil(ba - EPS) - 1)); return (True, w) if LO <= w <= HI else None
+    if d < 0: w = float(max(math.ceil(high + EDGE_C - EPS), math.floor(bb + EPS) + 1)); return (False, w) if LO <= 100 - w <= HI else None
 
 def stale(o, w):
     """is the waiting order o wrong for the wanted one w: wrong side, closer to fair value than allowed, or more than 1c away"""
@@ -52,7 +58,7 @@ class Trader(O.Version):
         if self.in_: return
         side = 0
         if fair is not None and not quiet and bb is not None and ba is not None and LAST_S <= left <= FIRST_S:
-            mid = (bb + ba) / 2; side = 1 if low > max(50, mid) + EPS else -1 if high < min(50, mid) - EPS else 0
+            mid = (bb + ba) / 2; side = cheap(low, high, mid)
         if self.name == "now":
             if self.due:
                 at, d, lim = self.due

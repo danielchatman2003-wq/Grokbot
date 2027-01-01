@@ -1,5 +1,5 @@
 """REAL MONEY, Kalshi KXBTC15M: buy once and hold to settlement, 1 contract. The rule is btc_hold.want(): one waiting limit order (post-only, no fee) per
-window, on the side BTC is on of the price to beat, 3c or more under our fair value, from 1 minute in until 2 minutes before the end. Once it fills nothing
+window, on whichever side Kalshi has under our fair value, 3c or more under it, from 1 minute in until 2 minutes before the end. Once it fills nothing
 is sold: no stop, no target, Kalshi pays 100c or 0c. A loss is the whole price paid.
 Limits and safety are btc_mm_live.py's: session stop -$3.00, cash floor $2.00, halt + STOP_TRADING on anything unexpected. Turning the bot off in the middle
 of a window, or a halt, sells what it holds at the market.
