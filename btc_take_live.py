@@ -1,4 +1,6 @@
-"""REAL MONEY, Kalshi KXBTC15M: buy first by TAKING, then sell with a waiting limit order. 1 contract.
+"""REAL MONEY, Kalshi KXBTC15M: fair value market maker, 1 contract. With MAKER on, both getting in and getting out are waiting limit orders
+(post-only, no fee): a buy of Yes waits EDGE_C or more under fair and a sell of Yes (= buying No) EDGE_C or more over it, as close to the market as that
+allows, and both move with fair value. Only the stop and the end of the window sell at the market. With MAKER off it gets in by taking:
 
 fair  the chance BTC ends over the price to beat: BTC now (half our own benchmark, half Kalshi's BTC futures, both lined up with the real index),
       how much BTC is moving right now (updated every second, the newest seconds count most), and the time left. On recorded data each told about half of the real index's next 1-3 seconds
@@ -18,6 +20,7 @@ from btc_maker import EPS, HI, LO, STOP_C, log
 from btc_value import Feed, fair_value, fee_c, STOP
 
 CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_S, RUFF = 2.0, 90, 60, 3.0, 2.0, 60.0, 0.82
+MAKER, QUOTE_S = True, 30
 class Finished(Exception): pass
 
 class Taker(B.Live):
@@ -40,12 +43,23 @@ class Taker(B.Live):
             if k >= 0.005: self.change(d * k, 100 * float(r["average_fill_price"]), 100 * k * float(r.get("average_fee_paid") or 0), f"took {'Yes' if d > 0 else 'No'}, fair {f:.1f}c, {1000 * dt:.0f} ms")
             else: log(f"LIVE missed: the {px:.0f}c price was gone")
         finally: self.buying = False
+    def quote(self, now, bb, ba, quiet, left):
+        """holding nothing: keep one waiting buy and one waiting sell around fair value"""
+        on = self.armed and not quiet and self.fills_ok and LAST_S < left <= 899 and self.fair is not None; self.gap = max(1.0, ba - bb)
+        for buy in (True, False):
+            w, o = None, self.S[buy]
+            if on:
+                w = float(min(math.floor(self.low - EDGE_C + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(self.high + EDGE_C - EPS), math.floor(bb + EPS) + 1))
+                if not LO <= (w if buy else 100 - w) <= HI: w = None
+            if o is None:
+                if w is not None and now >= self.next_at[buy] and now >= self.next_buy: B.EXPIRE_S = QUOTE_S; self.S[buy] = o = B.Ord(buy, w, B.SIZE, now); self.next_at[buy] = now + B.GAP_S; self.go(self.place(o, self.t))
+            elif not o.want_cancel and (w is None or (o.px > w + EPS if buy else o.px < w - EPS) or abs(o.px - w) > 1 + EPS or now - o.at > QUOTE_S - 5): self.drop(buy)      # too eager, too far, or about to expire
     def think(self, now, mid, sig, speed, book, quiet, left):
         bb, ba = self.best = book.best(); self.left = left
         if self.dead: self.drop(True); self.drop(False); return
         if self.exiting or self.buying or bb is None or ba is None: return
         if abs(self.pos) >= 0.005:
-            self.next_buy = now + AGAIN_S
+            self.next_buy = now + AGAIN_S; self.drop(self.pos > 0)                                            # the rest of a half-filled buy
             d = 1 if self.pos > 0 else -1; px = bb if d > 0 else ba; buy = d < 0; o = self.S[buy]; q = abs(self.pos)
             why = "stop" if d * (px - self.cost) - self.efee / max(self.first, 0.01) - fee_c(px) <= STOP_C else "end of window" if left < FLAT_S else ""
             if why:
@@ -55,8 +69,9 @@ class Taker(B.Live):
             if o is None and now >= self.next_at[buy]:
                 w = max(w, math.floor(bb) + 1.0) if d > 0 else min(w, math.ceil(ba) - 1.0)                # already past it: wait one tick better, never pay to get out with a profit
                 if 1 <= w <= 99: B.EXPIRE_S = int(left) - 10; self.S[buy] = o = B.Ord(buy, w, round(q, 2), now); self.next_at[buy] = now + B.GAP_S; self.go(self.place(o, self.t)); log(f"LIVE limit {'sell' if d > 0 else 'buy back'} up at {w:.0f}c (cost {self.cost:.1f}c, fee {self.efee:.2f}c)")
-            elif o and not o.want_cancel and (d * (o.px - w) > 1 + EPS and d * (px - o.px) < -1 or abs(o.n - o.got() - q) > 0.005 and o.state == "resting"): self.drop(buy)
+            elif o and not o.want_cancel and (d * (o.px - w) < -EPS or d * (o.px - w) > 1 + EPS and d * (px - o.px) < -1 or abs(o.n - o.got() - q) > 0.005 and o.state == "resting"): self.drop(buy)
             return
+        if MAKER: self.quote(now, bb, ba, quiet, left); return
         if any(self.S.values()): self.drop(True); self.drop(False); return
         if not self.armed or quiet or not self.fills_ok or now < self.next_buy or not LAST_S < left <= 899 or self.fair is None: return
         lo, hi = self.low, self.high                                                                  # Yes's worth by the lower and the higher of the two
