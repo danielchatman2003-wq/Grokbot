@@ -3,7 +3,7 @@
 allows, and both move with fair value. Only the stop and the end of the window sell at the market. With MAKER off it gets in by taking:
 
 fair  the chance BTC ends over the price to beat: BTC now (half our own benchmark, half Kalshi's BTC futures, both lined up with the real index),
-      how much BTC is moving right now (updated every second, the newest seconds count most), and the time left. On recorded data each told about half of the real index's next 1-3 seconds
+      how much BTC is moving (high-low range of the last minutes, updated every second, the newest count most), and the time left. On recorded data each told about half of the real index's next 1-3 seconds
 in    Kalshi sells Yes EDGE_C or more under fair: take Yes. It buys Yes EDGE_C or more over fair: take No. No waiting.
       It has to be true with our benchmark alone AND with the futures alone: if one is late, the other says so. A real overshoot still passes
 out   the moment it is bought, a limit sell goes up one spread over what we paid (fees not counted, the user handles those); it stays there
@@ -19,7 +19,7 @@ import btc_mm_live as B
 from btc_maker import EPS, HI, LO, STOP_C, log
 from btc_value import Feed, fair_value, fee_c, STOP
 
-CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_S, RUFF = 2.0, 90, 60, 3.0, 2.0, 60.0, 0.82
+CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_M, SIZE = 2.0, 90, 60, 3.0, 2.0, 5.0, 1.15
 MAKER, QUOTE_S = True, 30
 class Finished(Exception): pass
 
@@ -81,12 +81,14 @@ class Taker(B.Live):
         self.buying = True; self.gap = max(1.0, ba - bb); self.go(self.enter(d, self.t, float(max(lim, px) if d > 0 else min(lim, px))))
 
 def usual_move(P, t):
-    """live volatility, new every second: dollars BTC's next-minute average usually lands from now. Each second's move counts, the newest most: a second's
-    weight halves every HALF_S. RUFF: on recorded data 1-second moves overstate longer ones by this much. P = {second: price}; None = too many holes"""
+    """live volatility, new every second: dollars BTC's next-minute average usually lands from now. Takes the high-low range of each of the last 30 minutes
+    (counted back from this second); a minute's weight halves every HALF_M minutes. SIZE: fitted on how the first half of 760 windows really finished, checked on
+    the second half. P = {second: price}; None = too many holes"""
     v = w = n = 0.0
-    for s in range(t - 600, t + 1):
-        if s in P and s - 1 in P: k = 0.5 ** ((t - s) / HALF_S); v += k * (P[s] - P[s - 1]) ** 2; w += k; n += s > t - 300
-    return math.sqrt(20 * max(RUFF * v / w, 0.05)) if n >= 270 else None
+    for j in range(30):
+        q = [P[s] for s in range(t - 60 * (j + 1), t - 60 * j + 1) if s in P]
+        if len(q) >= 50: k = 0.5 ** (j / HALF_M); v += k * (max(q) - min(q)) ** 2 / (240 * math.log(2)); w += k; n += j < 6
+    return math.sqrt(20 * max(SIZE ** 2 * v / w, 0.05)) if n >= 5 else None
 
 class TakeMM(B.LiveMM):
     def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows; self.said = 0.0; self.vat, self.vol = 0, None; self.fgap = None; self.fat = 0.0; self.fh = collections.deque(); self.flog = open(os.path.join(B.HERE, "data", "btctake_fair.log"), "a")
