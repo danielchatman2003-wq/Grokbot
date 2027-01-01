@@ -13,8 +13,9 @@ Versions: pro; pro-50ms and pro-10ms (the same bot if its orders reached Kalshi 
 bot with the futures taken out); pro-hold (for 15 s after a fill it only sells for 1c or more over cost, unless the
 signals or the stop say get out); both-sides (pro-hold, no new order in the last 90 s,
 out by 60 s); any-side (the same, but opens Yes only while BTC is over the price to beat and up over the
-last minute, No only while it is under and down); live-twin (any-side, and BTC is past the price to beat by half a usual
-minute and has not crossed it for 2 minutes: what btc_mm_live.py does); momentum (any-side, past it by half a usual minute
+last minute, No only while it is under and down); clear (any-side, and BTC is past the price to beat by half a usual
+minute and has not crossed it for 2 minutes); live-twin (clear, and nothing new while Kalshi's usual 3-second move is over
+4c: what btc_mm_live.py does); momentum (any-side, past it by half a usual minute
 after a full usual minute of movement, with no wait); old-2c (the old bot, as the yardstick).
 usage: python3 btc_mm.py | --report | --fit recording.pkl
 """
@@ -36,7 +37,8 @@ COLS = "t left strike pb pa pbs pas pbn pan pbw paw pf cb cbf br kb ka kbs kas k
 #             name        latency  width k  futures
 PRO = {"pro": (0.15, 0.7, True), "pro-50ms": (0.05, 0.7, True), "pro-10ms": (0.01, 0.7, True), "pro-wide": (0.15, 1.2, True), "no-futures": (0.15, 0.7, False),
        "pro-hold": (0.15, 0.7, True, 15.0), "both-sides": (0.055, 0.7, True, 15.0, 90), "any-side": (0.055, 0.7, True, 15.0, 90, "any"),
-       "momentum": (0.055, 0.7, True, 15.0, 90, "momentum"), "live-twin": (0.055, 0.7, True, 15.0, 90, "clear")}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
+       "momentum": (0.055, 0.7, True, 15.0, 90, "momentum"), "clear": (0.055, 0.7, True, 15.0, 90, "clear"),
+       "live-twin": (0.055, 0.7, True, 15.0, 90, "clear", 4.0)}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
 
 class Signals:
     """Features in cents (or -1..1), from looks 50 ms apart. The same code runs for the fit and live."""
@@ -72,7 +74,7 @@ class Signals:
         d = [(b - a) ** 2 for a, b in zip(M, M[3:])]; return math.sqrt(sum(d) / len(d)) if len(d) >= 5 else None
 
 class Pro(Version):
-    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0, trend=""): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last, self.trend = lat, k, fut, hold, last, trend; self.dirn = 0; self.scratch = False
+    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0, trend="", fast=99.0): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last, self.trend, self.fast = lat, k, fut, hold, last, trend, fast; self.dirn = 0; self.scratch = False
     def cancel(self, buy, now):
         o = self.O[buy]
         if o and o.dead_at is None: o.dead_at = now + self.lat
@@ -87,6 +89,7 @@ class Pro(Version):
         if bb is None or ba is None or sig is None or speed is None or quiet or left <= MIN_LEFT: return None
         closing = self.pos < 0 if buy else self.pos > 0; fair = mid + sig
         if not closing and (self.pos or left > MAX_LEFT or left <= self.last or (sig <= -LEAN_C if buy else sig >= LEAN_C)): return None
+        if not closing and speed > self.fast: return None
         if self.trend and not closing and self.dirn != (1 if buy else -1): return None
         m = 0.0 if closing else min(max(1.0 + self.k * speed, 2.0), 15.0)
         w = min(math.floor(fair - m + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(fair + m - EPS), math.floor(bb + EPS) + 1)
@@ -137,9 +140,17 @@ class MM(O.Maker):
     def directions(self, now, a, b):
         """a = BTC minus the price to beat, b = BTC's move over the last minute; 1 = Yes side, -1 = No side, 0 = no direction"""
         d = 1 if a > 0 else -1 if a < 0 else 0; u = math.sqrt(60 * max(self.sig.v2, 1.0))                # u = the usual one-minute move
-        if (self.K, d) != self.side: self.side, self.side_at = (self.K, d), now                          # a crossing, or a new window
+        if (self.K, d) != self.side:                                                                      # a crossing, or a new window
+            self.side_at = now
+            if self.side is None: self.side_at = self.since(now, d)                                      # just started: look back
+            self.side = (self.K, d)
         go = d if d * b > 0 else 0
         return {"any": go, "clear": go if abs(a) >= CLEAR * u and now - self.side_at >= CLEAR_S else 0, "momentum": go if abs(a) >= CLEAR * u and abs(b) >= u else 0}
+    def since(self, now, d):
+        """when BTC last changed sides in this window, from the index's history"""
+        t = int(now); start = math.ceil(self.close - 900)
+        while t > start and (p := self.feed.P.get(t - 1, self.feed.P.get(t - 2))) is not None and d * (p - self.K) > 0: t -= 1
+        return float(t)
     def think(self, now):
         self.last_think = now; left = self.close - now; r = self.look(now) if self.book.ready else None; mid = raw = None; s = {True: None, False: None}
         late = "BRTI late" if now - self.feed.ts > O.BRTI_LATE else "Coinbase late" if now - self.cb_at > O.CB_LATE else "futures late" if now - self.perp_at > PERP_LATE else ""
@@ -151,7 +162,7 @@ class MM(O.Maker):
             if F:
                 for f in s: s[f] = sum(w * F[k] for k, w in self.W["futures" if f else "no_futures"].items())
         b0 = self.feed.P.get(int(self.feed.ts) - 60); a, b = (self.feed.live - self.K, self.feed.live - b0) if b0 and self.feed.live else (0, 0)
-        self.dirs = self.directions(now, a, b)
+        self.dirs = self.directions(now, a, b) if b0 and self.feed.live else {}                          # no history yet: no direction, and the clock isn't touched
         for v in self.V: v.dirn = self.dirs.get(getattr(v, "trend", ""), 0)
         self.late = late; self.now_look = None if r is None else {"mid": mid, "sig": s[True]}            # for btc_mm_live.py
         for v in self.V:
