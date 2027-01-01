@@ -90,6 +90,11 @@ def usual_move(P, t):
         if len(q) >= 50: k = 0.5 ** (j / HALF_M); v += k * (max(q) - min(q)) ** 2 / (240 * math.log(2)); w += k; n += j < 6
     return math.sqrt(20 * max(SIZE ** 2 * v / w, 0.05)) if n >= 5 else None
 
+def worth(btc, vol, strike, left):
+    """what Yes is worth in cents: the chance the last minute's average ends over the strike. BTC's recent push is left out on purpose: counting half of it
+    made the fair value worse in both halves of 760 finished windows"""
+    return fair_value(btc, btc, vol, vol, strike, left, 0.0)["raw"]
+
 class TakeMM(B.LiveMM):
     def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows; self.said = 0.0; self.vat, self.vol = 0, None; self.fgap = None; self.fat = 0.0; self.fh = collections.deque(); self.flog = open(os.path.join(B.HERE, "data", "btctake_fair.log"), "a")
     def futures_btc(self, now):
@@ -106,7 +111,7 @@ class TakeMM(B.LiveMM):
     def think(self, now):
         st, us, left = self.feed.stats(), self.btc(now), self.close - now; L = self.L; fu = self.futures_btc(now); px = (us + fu) / 2 if us and fu else us
         if int(self.feed.ts) != self.vat: self.vat = int(self.feed.ts); self.vol = usual_move(dict(self.feed.P), self.vat)
-        F = [fair_value(x, st[1], self.vol, self.vol, self.K, left, 0.0)["raw"] for x in (px, us, fu or us)] if st and self.vol and px and left > FLAT_S else None
+        F = [worth(x, self.vol, self.K, left) for x in (px, us, fu or us)] if st and self.vol and px and left > FLAT_S else None
         L.fair, L.low, L.high = (F[0], min(F), max(F)) if F else (None, None, None)
         super().think(now)
         if now - self.said >= 1 and L.fair is not None and self.book.ready:
