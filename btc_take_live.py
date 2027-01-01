@@ -1,6 +1,6 @@
 """REAL MONEY, Kalshi KXBTC15M: fair value market maker, 1 contract. With MAKER on, both getting in and getting out are waiting limit orders
 (post-only, no fee): a buy of Yes waits EDGE_C or more under fair and a sell of Yes (= buying No) EDGE_C or more over it, as close to the market as that
-allows, and both move with fair value. Only BTC's side of the price to beat is bought (SIDE), so one order waits at a time. Only the stop and the end of the window sell at the market. With MAKER off it gets in by taking:
+allows, and both move with fair value. Only the side that is under our fair value is bought (SIDE), so one order waits at a time. Only the stop and the end of the window sell at the market. With MAKER off it gets in by taking:
 
 fair  the chance BTC ends over the price to beat: BTC now (half our own benchmark, half Kalshi's BTC futures, both lined up with the real index),
       how much BTC is moving (high-low range of the last minutes, updated every second, the newest count most), and the time left. On recorded data each told about half of the real index's next 1-3 seconds
@@ -10,7 +10,7 @@ out   the moment it is bought, a limit sell goes up WIN_C over what we paid (fee
 else  the price we could sell at is DROP_C under what we paid (fees not counted): sell at the market. Under 60 s left: sell at the market. No new buy in the last 90 s
 Limits and safety are btc_mm_live.py's: session stop -$3.00, cash floor $2.00, halt + STOP_TRADING on anything unexpected.
 Trades --windows full windows (default 1), from the start of the next one, then ends with STOP_TRADING on.
-usage: python3 btc_take_live.py --live [--windows N] | --report
+usage: python3 btc_take_live.py --live [--windows N] [--now] | --report
 """
 import asyncio, collections, csv, json, math, os, sys, time, uuid
 import btc_maker as O
@@ -20,7 +20,7 @@ from btc_maker import EPS, HI, LO, log
 from btc_value import Feed, fair_value, fee_c, STOP
 
 CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_M, SIZE = 2.0, 90, 60, 3.0, 2.0, 5.0, 1.15
-MAKER, QUOTE_S, SIDE, DROP_C, WIN_C = True, 30, True, 4.0, 2.0
+MAKER, QUOTE_S, SIDE, DROP_C, WIN_C = True, 30, "value", 4.0, 2.0
 LATE_S = 20                     # a window counts as full if the bot started no more than this many seconds into it
 class Finished(Exception): pass
 
@@ -45,9 +45,10 @@ class Taker(B.Live):
             else: log(f"LIVE missed: the {px:.0f}c price was gone")
         finally: self.buying = False
     def allowed(self, yes):
-        """the user's rule: get into Yes only with BTC over the price to beat, into No only with it under. Fair is over 50c exactly when BTC is over, and both
-        our benchmark and the futures have to say so; if they disagree, neither side is allowed"""
-        return not SIDE or (self.low > 50 + EPS if yes else self.high < 50 - EPS)
+        """which side may be bought. SIDE "value" (the user's rule): the side that is under our fair value at Kalshi's middle price, by our benchmark and by the
+        futures both; if they disagree, neither. "btc": only the side BTC is on of the price to beat. "": both"""
+        if SIDE == "value": bb, ba = self.best; mid = (bb + ba) / 2; return self.low > mid + EPS if yes else self.high < mid - EPS
+        return SIDE != "btc" or (self.low > 50 + EPS if yes else self.high < 50 - EPS)
     def quote(self, now, bb, ba, quiet, left):
         """holding nothing: keep one waiting buy and one waiting sell around fair value"""
         on = self.armed and not quiet and self.fills_ok and LAST_S < left <= 899 and self.fair is not None; self.gap = max(1.0, ba - bb)
@@ -131,6 +132,8 @@ def arm(why):
     with open(STOP, "a") as f: f.write(f"armed {time.strftime('%FT%TZ', time.gmtime())}: {why}\n")
 
 def main():
+    global LATE_S
+    if "--now" in sys.argv: LATE_S = 900                                                        # join the window that is already on
     O.THINK_S = 0.01; O.SECONDS = "btctake_seconds.log"; B.CSV = CSV; n = int(sys.argv[sys.argv.index("--windows") + 1]) if "--windows" in sys.argv else 1
     if os.path.exists(STOP): sys.exit("STOP_TRADING is on: not starting. " + open(STOP).read().strip()[-200:])
     net = B.Net(); mm = TakeMM(net.r, Feed(), json.load(open(M.WEIGHTS)), Taker(net), windows=n); why = None
