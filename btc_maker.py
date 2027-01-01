@@ -29,7 +29,7 @@ OLD = ["math-1c", "math-2c", "market-1c"]
 FLOW_S, FLOW_SHARE, FLOW_MIN, FLOW_CB = 3.0, 0.65, 50, 0.5
 LAT, PULL_S, STOP_C, LO, HI = 0.15, 3.0, -20.0, 10, 90
 MAX_LEFT, MIN_LEFT, BRTI_LATE, CB_LATE, UPDATE_S = 870, 10, 2.5, 4.0, 300
-EPS = 1e-6
+EPS, THINK_S, SECONDS = 1e-6, 0.05, "btcm_seconds.log"
 def log(s): print(time.strftime("%m-%d %H:%M:%S ", time.gmtime()) + s, flush=True)
 
 class Book:
@@ -213,9 +213,9 @@ class Maker:
                 async with websockets.connect(WS_URL, additional_headers=self.r.ws_headers(), ping_interval=20, max_queue=None) as ws:
                     await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta", "trade"], "market_ticker": m["ticker"]}}))
                     while time.time() < self.close - 0.5:
-                        try: self.on_msg(json.loads(await asyncio.wait_for(ws.recv(), 0.1)), time.time())
+                        try: self.on_msg(json.loads(await asyncio.wait_for(ws.recv(), max(THINK_S, 0.02))), time.time())
                         except asyncio.TimeoutError: pass
-                        if self.book.ready and time.time() - self.last_think >= 0.05: self.think(time.time())
+                        if self.book.ready and time.time() - self.last_think >= THINK_S: self.think(time.time())
             except (OSError, websockets.WebSocketException, asyncio.TimeoutError) as e:
                 log(f"Kalshi feed dropped ({type(e).__name__}), reconnecting; orders cleared"); self.book = Book()
                 for v in self.V: v.O = {True: None, False: None}
@@ -227,7 +227,7 @@ class Maker:
             for v in held: v.settle(time.time(), yes)
         log(f"WINDOW {m['ticker'][-15:]} over | {self.score()} | jumps dodged {self.jumps}"); self.m = None
     async def run(self):
-        self.sec = open(os.path.join(os.environ.get("BTCM_DIR", os.path.join(HERE, "data")), "btcm_seconds.log"), "a")
+        self.sec = open(os.path.join(os.environ.get("BTCM_DIR", os.path.join(HERE, "data")), SECONDS), "a")
         asyncio.create_task(run_brti(self.r, self.feed)); asyncio.create_task(self.coinbase()); asyncio.create_task(self.history())
         log(f"BTC maker starting on PAPER, 1 contract, {len(VERSIONS)} versions side by side")
         while True:
