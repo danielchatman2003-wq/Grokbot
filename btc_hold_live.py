@@ -1,6 +1,6 @@
-"""REAL MONEY, Kalshi KXBTC15M: buy once and hold to settlement, 1 contract. The rule is btc_hold.want(): one waiting limit order (post-only, no fee) per
+"""REAL MONEY, Kalshi KXBTC15M: buy once, then a 40c stop or settlement, 1 contract. The rule is btc_hold.want(): one waiting limit order (post-only, no fee) per
 window, on the favorite, 3c or more under our fair value, from 1 minute in until 2 minutes before the end. Once it
-fills nothing is sold: Kalshi pays 100c or 0c, so a loss is the whole price (EXITS on: a stop and a sell at 90c). Never a second buy in the same window.
+fills: a market sell if it can only be sold DROP_C or more under what was paid (a jump can go past that), else Kalshi pays 100c or 0c (TAKE on: also a sell at 90c). Never a second buy in the same window.
 Limits and safety are btc_mm_live.py's: the session stop is the user's loss limit, cash floor $2.00, halt + STOP_TRADING on anything unexpected. Turning the bot off in the middle
 of a window, or a halt, sells what it holds at the market.
 usage: python3 btc_hold_live.py --live [--windows N] [--now] | --loss-limit CENTS | --report
@@ -15,7 +15,7 @@ from btc_take_live import Finished, TakeMM, Taker, arm
 from btc_value import Feed, STOP
 
 CSV = os.path.join(B.HERE, "data", "btchold_live.csv"); QUOTE_S, PAID_S = 30, 300; LIMIT = os.path.join(B.HERE, "data", "btchold_limit.json")
-EXITS, DROP_C, TAKE_C, QUIT_S = False, 15.0, 90, 5      # EXITS off (the user's rule): hold to settlement. On: stop DROP_C under what was paid, sell at TAKE_C; no selling in the last QUIT_S
+STOP, TAKE, DROP_C, TAKE_C, QUIT_S = True, False, 40.0, 90, 5      # the user's rule: a stop DROP_C under what was paid, else hold to settlement. TAKE on: also a waiting sell at TAKE_C. No selling in the last QUIT_S
 
 class Holder(Taker):
     """one buy per window; then a waiting sell at TAKE_C, a market sell if it drops DROP_C, or settlement"""
@@ -23,7 +23,7 @@ class Holder(Taker):
     def change(self, d, px, fee, how): self.bought = self.t; super().change(d, px, fee, how)
     def stop(self, now, book, left):
         bb, ba = self.best = book.best(); d = 1 if self.pos > 0 else -1; px = bb if d > 0 else ba
-        if not EXITS or abs(self.pos) < 0.005 or self.exiting or self.dead or px is None or left < QUIT_S or now < self.retry_exit or d * (px - self.cost) > -DROP_C + EPS: return
+        if not STOP or abs(self.pos) < 0.005 or self.exiting or self.dead or px is None or left < QUIT_S or now < self.retry_exit or d * (px - self.cost) > -DROP_C + EPS: return
         self.exiting = True; self.go(self.take("stop", self.t))
     def think(self, now, mid, sig, speed, book, quiet, left):
         bb, ba = self.best = book.best(); self.left = left
@@ -37,7 +37,7 @@ class Holder(Taker):
             if o and not o.want_cancel and not getattr(o, "out", False) and (H.stale(o, w) or now - o.at > QUOTE_S - 5): self.drop(buy)
         if w and self.bought != self.t and not held and not any(self.S.values()) and now >= self.next_at[w[0]]:
             B.EXPIRE_S = QUOTE_S; self.S[w[0]] = o = B.Ord(w[0], w[1], B.SIZE, now); self.next_at[w[0]] = now + B.GAP_S; self.go(self.place(o, self.t))
-        if not EXITS or not held or self.S[d > 0]: return                                                              # nothing held, or the rest of the buy is still waiting
+        if not TAKE or not held or self.S[d > 0]: return                                                              # nothing held, or the rest of the buy is still waiting
         buy = d < 0; o = self.S[buy]; q = round(abs(self.pos), 2); paid = self.cost if d > 0 else 100 - self.cost; top = bb if d > 0 else None if ba is None else 100 - ba
         x = float(max(TAKE_C, math.ceil(paid + 3 - EPS), math.floor(top or 0) + 1)); px = x if d > 0 else 100 - x      # already over it: wait one tick better
         if o is None:
