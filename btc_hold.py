@@ -1,14 +1,16 @@
 """Kalshi KXBTC15M, buy once and hold to settlement. PAPER ONLY: this file never builds the order sender, so it cannot place an order.
 
 One buy per window, 1 contract, no stop and no target. What may be bought:
-  side   whichever side Kalshi has under our fair value (by our benchmark and by the futures both), above or below 50c (the user's rule).
+  side   the favorite (over 50c on Kalshi), only while Kalshi has it under our fair value (by our benchmark and by the futures both).
+         With FAVORITE off, whichever side is under fair value.
          With BTC_SIDE on, only if BTC is also on that side of the price to beat
   when   from 1 minute into the window until 2 minutes before the end, price 10c to 90c
 Two traders follow the same rule side by side, to see which way of getting in is better:
   wait   a waiting limit order EDGE_C under fair value, moved with it, no fee. Fills are strict: it counts LAT after it is sent, stands behind everything
          shown at its price, and fills only when real trades use up that line or go through it
   now    buys at the asking price, with the fee, when the side is EDGE_C under fair value
-Fair value is btc_take_live.py's. On 3,400 past windows buying at the asking price made +1.4c a trade before the fee and -0.1c after it (BTC_SIDE on: +1.8c and +0.2c).
+Fair value is btc_take_live.py's. On 3,408 past windows the favorite, 3c or more under fair value and bought at the asking price, won 67%: +2.4c a trade before the
+fee, +0.8c (+-1.0) after it. Either side: +1.4c and -0.1c.
 usage: python3 btc_hold.py [--minutes N] | --report
 """
 import asyncio, json, math, os, sys, time, types
@@ -20,7 +22,7 @@ from btc_take_live import TakeMM, usual_move, worth
 from btc_value import Feed, fee_c
 from kalshi_client import KalshiREST
 
-BETS = os.path.join(B.HERE, "data", "btchold_bets.json"); EDGE_C, FIRST_S, LAST_S, BTC_SIDE = 3.0, 840, 120, False
+BETS = os.path.join(B.HERE, "data", "btchold_bets.json"); EDGE_C, FIRST_S, LAST_S, BTC_SIDE, FAVORITE = 3.0, 840, 120, False, True
 
 def load(): return json.load(open(BETS)) if os.path.exists(BETS) else []
 def save(X):
@@ -29,8 +31,8 @@ def save(X):
 
 def cheap(low, high, mid):
     """1 = Yes is under our fair value at Kalshi's middle price, -1 = No is, 0 = neither or our two prices disagree"""
-    if low > mid + EPS and (not BTC_SIDE or low > 50 + EPS): return 1
-    return -1 if high < mid - EPS and (not BTC_SIDE or high < 50 - EPS) else 0
+    d = 1 if low > mid + EPS and (not BTC_SIDE or low > 50 + EPS) else -1 if high < mid - EPS and (not BTC_SIDE or high < 50 - EPS) else 0
+    return d if not FAVORITE or d * (mid - 50) > EPS else 0
 
 def want(low, high, bb, ba, left):
     """the one waiting order the rule asks for: (buy Yes?, price in Yes cents), or None. Selling Yes is buying No"""
