@@ -15,7 +15,8 @@ signals or the stop say get out); both-sides (pro-hold, no new order in the last
 out by 60 s); any-side (the same, but opens Yes only while BTC is over the price to beat and up over the
 last minute, No only while it is under and down); clear (any-side, and BTC is past the price to beat by half a usual
 minute and has not crossed it for 2 minutes); live-twin (clear, and nothing new while Kalshi's usual 3-second move is over
-4c: what btc_mm_live.py does); momentum (any-side, past it by half a usual minute
+4c: what btc_mm_live.py does); front (live-twin waiting at the best price, and holding its place in line); trades-with (live-twin,
+only while Coinbase's last 10 s of trades push our way by TAPE BTC); trades-fade (live-twin, but not while they already push our way that hard); momentum (any-side, past it by half a usual minute
 after a full usual minute of movement, with no wait); old-2c (the old bot, as the yardstick).
 usage: python3 btc_mm.py | --report | --fit recording.pkl
 """
@@ -30,7 +31,7 @@ from kalshi_client import KalshiREST, signed_headers
 
 HERE = os.path.dirname(os.path.abspath(__file__)); CSV = os.path.join(HERE, "data", "btcmm_paper.csv"); WEIGHTS = os.path.join(HERE, "btc_mm_weights.json")
 PERP, PERP_PATH = "KXBTCPERP", "/trade-api/ws/v2/margin"; PERP_URL = "wss://api.elections.kalshi.com" + PERP_PATH
-HORIZON, PERP_LATE, LEAN_C, SCRATCH_C, CLEAR, CLEAR_S = 3.0, 2.0, 1.0, 0.5, 0.5, 120
+HORIZON, PERP_LATE, LEAN_C, SCRATCH_C, CLEAR, CLEAR_S, TAPE = 3.0, 2.0, 1.0, 0.5, 0.5, 120, 0.25
 N = NormalDist()
 # one look at everything; the recorder writes the same columns
 COLS = "t left strike pb pa pbs pas pbn pan pbw paw pf cb cbf br kb ka kbs kas kbn kan kbw kaw kf".split(); C = {k: i for i, k in enumerate(COLS)}
@@ -38,7 +39,8 @@ COLS = "t left strike pb pa pbs pas pbn pan pbw paw pf cb cbf br kb ka kbs kas k
 PRO = {"pro": (0.15, 0.7, True), "pro-50ms": (0.05, 0.7, True), "pro-10ms": (0.01, 0.7, True), "pro-wide": (0.15, 1.2, True), "no-futures": (0.15, 0.7, False),
        "pro-hold": (0.15, 0.7, True, 15.0), "both-sides": (0.055, 0.7, True, 15.0, 90), "any-side": (0.055, 0.7, True, 15.0, 90, "any"),
        "momentum": (0.055, 0.7, True, 15.0, 90, "momentum"), "clear": (0.055, 0.7, True, 15.0, 90, "clear"),
-       "live-twin": (0.055, 0.7, True, 15.0, 90, "clear", 4.0)}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
+       "live-twin": (0.055, 0.7, True, 15.0, 90, "clear", 4.0),
+       "front": (0.055, 0.0, True, 15.0, 90, "clear", 4.0, 0.0, 0.3), "trades-with": (0.055, 0.7, True, 15.0, 90, "clear", 4.0, None, 0.0, 1), "trades-fade": (0.055, 0.7, True, 15.0, 90, "clear", 4.0, None, 0.0, -1)}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
 
 class Signals:
     """Features in cents (or -1..1), from looks 50 ms apart. The same code runs for the fit and live."""
@@ -74,7 +76,7 @@ class Signals:
         d = [(b - a) ** 2 for a, b in zip(M, M[3:])]; return math.sqrt(sum(d) / len(d)) if len(d) >= 5 else None
 
 class Pro(Version):
-    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0, trend="", fast=99.0): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last, self.trend, self.fast = lat, k, fut, hold, last, trend, fast; self.dirn = 0; self.scratch = False
+    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0, trend="", fast=99.0, front=None, slack=0.0, tape=0): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last, self.trend, self.fast, self.front, self.slack, self.tape = lat, k, fut, hold, last, trend, fast, front, slack, tape; self.flow10 = 0.0; self.dirn = 0; self.scratch = False
     def cancel(self, buy, now):
         o = self.O[buy]
         if o and o.dead_at is None: o.dead_at = now + self.lat
@@ -91,7 +93,8 @@ class Pro(Version):
         if not closing and (self.pos or left > MAX_LEFT or left <= self.last or (sig <= -LEAN_C if buy else sig >= LEAN_C)): return None
         if not closing and speed > self.fast: return None
         if self.trend and not closing and self.dirn != (1 if buy else -1): return None
-        m = 0.0 if closing else min(max(1.0 + self.k * speed, 2.0), 15.0)
+        if self.tape and not closing and (1 if buy else -1) * self.tape * self.flow10 < (TAPE if self.tape > 0 else -TAPE): return None
+        m = 0.0 if closing else self.front if self.front is not None else min(max(1.0 + self.k * speed, 2.0), 15.0)
         w = min(math.floor(fair - m + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(fair + m - EPS), math.floor(bb + EPS) + 1)
         if closing and now - self.at < self.hold: w = min(w, self.cost - 1) if buy else max(w, self.cost + 1)
         lo, hi = (1, 99) if closing else (LO, HI)
@@ -111,6 +114,9 @@ class Pro(Version):
             if o is None:
                 if want is not None: self.O[buy] = o = Order(buy, float(want), now); o.live_at = now + self.lat
             elif o.dead_at is None:
+                if self.slack and want is not None and (o.px > want + EPS if buy else o.px < want - EPS):      # keep the place in line through a flicker of the signal
+                    w2 = self.want(buy, now, mid, sig + (self.slack if buy else -self.slack), speed, bb, ba, quiet, left)
+                    if w2 is not None and abs(w2 - o.px) < EPS: continue
                 if want is None or (o.px > want + EPS if buy else o.px < want - EPS) or abs(o.px - want) > 1 + EPS: self.cancel(buy, now)
 
 def near(d, best, w, up): return sum(s for p, s in d.items() if (p > best - w if up else p < best + w))
@@ -163,7 +169,8 @@ class MM(O.Maker):
                 for f in s: s[f] = sum(w * F[k] for k, w in self.W["futures" if f else "no_futures"].items())
         b0 = self.feed.P.get(int(self.feed.ts) - 60); a, b = (self.feed.live - self.K, self.feed.live - b0) if b0 and self.feed.live else (0, 0)
         self.dirs = self.directions(now, a, b) if b0 and self.feed.live else {}                          # no history yet: no direction, and the clock isn't touched
-        for v in self.V: v.dirn = self.dirs.get(getattr(v, "trend", ""), 0)
+        t10 = self.cbf - self.sig.ago(now, 10)[C["cbf"]] if self.sig.R else 0.0                          # Coinbase buyers minus sellers, last 10 s, BTC
+        for v in self.V: v.flow10 = t10; v.dirn = self.dirs.get(getattr(v, "trend", ""), 0)
         self.late = late; self.now_look = None if r is None else {"mid": mid, "sig": s[True]}            # for btc_mm_live.py
         for v in self.V:
             v.wake(now, self.book)

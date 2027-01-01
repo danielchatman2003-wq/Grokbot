@@ -189,6 +189,7 @@ class Maker:
                     await ws.send(json.dumps({"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["ticker"]}))
                     async for raw in ws:
                         d = json.loads(raw)
+                        if d.get("type") == "ticker" and hasattr(self, "cbf") and d.get("last_size"): self.cbf += float(d["last_size"]) * (1 if d["side"] == "buy" else -1)
                         if d.get("type") == "ticker": self.on_cb((float(d["best_bid"]) + float(d["best_ask"])) / 2, time.time())
             except Exception as e: log(f"Coinbase feed dropped ({type(e).__name__}), reconnecting"); await asyncio.sleep(1)
     async def history(self):
