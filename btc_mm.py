@@ -16,7 +16,8 @@ out by 60 s); any-side (the same, but opens Yes only while BTC is over the price
 last minute, No only while it is under and down); clear (any-side, and BTC is past the price to beat by half a usual
 minute and has not crossed it for 2 minutes); live-twin (clear, and nothing new while Kalshi's usual 3-second move is over
 4c: what btc_mm_live.py does); front (live-twin waiting at the best price, and holding its place in line); trades-with (live-twin,
-only while Coinbase's last 10 s of trades push our way by TAPE BTC); trades-fade (live-twin, but not while they already push our way that hard); momentum (any-side, past it by half a usual minute
+only while Coinbase's last 10 s of trades push our way by TAPE BTC); trades-fade (live-twin, but not while they already push our way that hard); value (Yes's worth
+from BTC, with Coinbase's order book moving the BTC price up or down: buys VALUE_C under it, sells at it); value-dir (the same, any-side's direction); momentum (any-side, past it by half a usual minute
 after a full usual minute of movement, with no wait); old-2c (the old bot, as the yardstick).
 usage: python3 btc_mm.py | --report | --fit recording.pkl
 """
@@ -31,7 +32,7 @@ from kalshi_client import KalshiREST, signed_headers
 
 HERE = os.path.dirname(os.path.abspath(__file__)); CSV = os.path.join(HERE, "data", "btcmm_paper.csv"); WEIGHTS = os.path.join(HERE, "btc_mm_weights.json")
 PERP, PERP_PATH = "KXBTCPERP", "/trade-api/ws/v2/margin"; PERP_URL = "wss://api.elections.kalshi.com" + PERP_PATH
-HORIZON, PERP_LATE, LEAN_C, SCRATCH_C, CLEAR, CLEAR_S, TAPE = 3.0, 2.0, 1.0, 0.5, 0.5, 120, 0.25
+HORIZON, PERP_LATE, LEAN_C, SCRATCH_C, CLEAR, CLEAR_S, TAPE, VALUE_C, TILT = 3.0, 2.0, 1.0, 0.5, 0.5, 120, 0.25, 3.0, 2.8
 N = NormalDist()
 # one look at everything; the recorder writes the same columns
 COLS = "t left strike pb pa pbs pas pbn pan pbw paw pf cb cbf br kb ka kbs kas kbn kan kbw kaw kf".split(); C = {k: i for i, k in enumerate(COLS)}
@@ -40,7 +41,8 @@ PRO = {"pro": (0.15, 0.7, True), "pro-50ms": (0.05, 0.7, True), "pro-10ms": (0.0
        "pro-hold": (0.15, 0.7, True, 15.0), "both-sides": (0.055, 0.7, True, 15.0, 90), "any-side": (0.055, 0.7, True, 15.0, 90, "any"),
        "momentum": (0.055, 0.7, True, 15.0, 90, "momentum"), "clear": (0.055, 0.7, True, 15.0, 90, "clear"),
        "live-twin": (0.055, 0.7, True, 15.0, 90, "clear", 4.0),
-       "front": (0.055, 0.0, True, 15.0, 90, "clear", 4.0, 0.0, 0.3), "trades-with": (0.055, 0.7, True, 15.0, 90, "clear", 4.0, None, 0.0, 1), "trades-fade": (0.055, 0.7, True, 15.0, 90, "clear", 4.0, None, 0.0, -1)}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
+       "front": (0.055, 0.0, True, 15.0, 90, "clear", 4.0, 0.0, 0.3), "trades-with": (0.055, 0.7, True, 15.0, 90, "clear", 4.0, None, 0.0, 1), "trades-fade": (0.055, 0.7, True, 15.0, 90, "clear", 4.0, None, 0.0, -1),
+       "value": (0.055, 0.0, True, 15.0, 90, "", 4.0, VALUE_C, 0.0, 0, True), "value-dir": (0.055, 0.0, True, 15.0, 90, "any", 4.0, VALUE_C, 0.0, 0, True)}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
 
 class Signals:
     """Features in cents (or -1..1), from looks 50 ms apart. The same code runs for the fit and live."""
@@ -76,7 +78,7 @@ class Signals:
         d = [(b - a) ** 2 for a, b in zip(M, M[3:])]; return math.sqrt(sum(d) / len(d)) if len(d) >= 5 else None
 
 class Pro(Version):
-    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0, trend="", fast=99.0, front=None, slack=0.0, tape=0): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last, self.trend, self.fast, self.front, self.slack, self.tape = lat, k, fut, hold, last, trend, fast, front, slack, tape; self.flow10 = 0.0; self.dirn = 0; self.scratch = False
+    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0, trend="", fast=99.0, front=None, slack=0.0, tape=0, val=False): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last, self.trend, self.fast, self.front, self.slack, self.tape, self.val = lat, k, fut, hold, last, trend, fast, front, slack, tape, val; self.flow10 = 0.0; self.dirn = 0; self.scratch = False
     def cancel(self, buy, now):
         o = self.O[buy]
         if o and o.dead_at is None: o.dead_at = now + self.lat
@@ -121,9 +123,35 @@ class Pro(Version):
 
 def near(d, best, w, up): return sum(s for p, s in d.items() if (p > best - w if up else p < best + w))
 
+class CoinbaseBook:
+    """Coinbase's order book near the price, and how far it says BTC's real worth is from the middle, in dollars"""
+    BAND = 400.0
+    def __init__(self): self.B, self.at, self.mid0, self.ema, self.t, self.tilt = {"buy": {}, "sell": {}}, 0.0, None, None, 0.0, 0.0
+    def on(self, d, now):
+        """False = the price has left the band we keep: connect again"""
+        if d.get("type") == "snapshot":
+            self.mid0 = m = (float(d["bids"][0][0]) + float(d["asks"][0][0])) / 2; self.at = now
+            for s, k in (("buy", "bids"), ("sell", "asks")): self.B[s] = {float(p): float(q) for p, q in d[k] if abs(float(p) - m) < self.BAND}
+        elif d.get("type") == "l2update" and self.mid0:
+            self.at = now
+            for s, p, q in d["changes"]:
+                p, q = float(p), float(q)
+                if q and abs(p - self.mid0) < self.BAND: self.B[s][p] = q
+                else: self.B[s].pop(p, None)
+        elif d.get("type") == "error": raise RuntimeError(str(d)[:120])
+        return True
+    def look(self, now, mid):
+        """once every 0.25 s: who is waiting within $10, against the last 2 minutes' usual; None = no fresh book"""
+        if now - self.at > 3 or not self.mid0 or not mid or abs(mid - self.mid0) > self.BAND - 50: return None
+        if now - self.t >= 0.25:
+            b = sum(q for p, q in self.B["buy"].items() if p >= mid - 10); a = sum(q for p, q in self.B["sell"].items() if p <= mid + 10)
+            x = (b - a) / (b + a) if a + b > 0 else 0.0
+            self.ema = x if self.ema is None or now - self.t > 30 else self.ema + (1 - math.exp(-(now - self.t) / 120)) * (x - self.ema); self.t = now; self.tilt = TILT * (x - self.ema)
+        return self.tilt
+
 class MM(O.Maker):
     def __init__(self, rest, feed, weights):
-        super().__init__(rest, feed); self.W, self.sig = weights, Signals(); self.P = {"bid": {}, "ask": {}}; self.pf = self.cbf = self.kf = 0.0; self.perp_at = 0.0; self.last_look = 0.0; self.spd = None; self.side, self.side_at, self.dirs = None, 0.0, {}
+        super().__init__(rest, feed); self.W, self.sig = weights, Signals(); self.P = {"bid": {}, "ask": {}}; self.pf = self.cbf = self.kf = 0.0; self.perp_at = 0.0; self.last_look = 0.0; self.spd = None; self.side, self.side_at, self.dirs = None, 0.0, {}; self.cbook = CoinbaseBook(); self.worth = None
         self.old = Version("old-2c", 0.3, 2.0, self.out); self.V = [Pro(n, self.out, *a) for n, a in PRO.items()] + [self.old]
     def look(self, now):
         B, K = self.P, self.book; kb, ka = K.best()
@@ -172,15 +200,17 @@ class MM(O.Maker):
         t10 = self.cbf - self.sig.ago(now, 10)[C["cbf"]] if self.sig.R else 0.0                          # Coinbase buyers minus sellers, last 10 s, BTC
         for v in self.V: v.flow10 = t10; v.dirn = self.dirs.get(getattr(v, "trend", ""), 0)
         self.late = late; self.now_look = None if r is None else {"mid": mid, "sig": s[True]}            # for btc_mm_live.py
+        tl = self.cbook.look(now, self.cb) if self.V else None; w = self.fair_raw(now, mid, tl) if tl is not None and mid is not None else None
+        self.worth = None if w is None else max(-15.0, min(15.0, w - mid))                               # Yes's worth from BTC and the order book, minus Kalshi's price
         for v in self.V:
             v.wake(now, self.book)
             if v is self.old:
                 if raw is not None: f = 0.3 * raw + 0.7 * mid; self.info[v.name] = f; v.think(now, f, self.book, bool(late) or now < self.quiet_until, left)
                 elif late or r is None: v.think(now, None, self.book, True, left)
-            else: self.info[v.name] = (mid or 0) + (s[v.fut] or 0); v.think(now, mid, s[v.fut], self.spd, self.book, bool(late), left)
+            else: self.info[v.name] = (mid or 0) + (s[v.fut] or 0); v.think(now, mid, self.worth if v.val else s[v.fut], self.spd, self.book, bool(late), left)
         if now - self.last_line >= 1:
             self.last_line = now; q = lambda o: "--" if not o else f"{o.px:.0f}"; fm = lambda x: "--" if x is None else f"{x:+.1f}"
-            print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | market {r[C['kb']] if r else '--'}/{r[C['ka']] if r else '--'} | signal {fm(s[True])} (no futures {fm(s[False])}) speed {fm(self.spd)} | futures {(r[3] + r[4]) / 2 if r else 0:.1f} BRTI {self.feed.live} strike {self.K} |",
+            print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | market {r[C['kb']] if r else '--'}/{r[C['ka']] if r else '--'} | signal {fm(s[True])} (no futures {fm(s[False])}) speed {fm(self.spd)} worth {fm(self.worth)} | futures {(r[3] + r[4]) / 2 if r else 0:.1f} BRTI {self.feed.live} strike {self.K} |",
                   f"{late or 'quoting'} |", " ".join(f"{v.name} {q(v.O[True])}/{q(v.O[False])} pos {v.pos:+d} {v.pnl:+.1f}c" for v in self.V), file=self.sec, flush=True)
         if now - self.last_update >= O.UPDATE_S: self.last_update = now; log("UPDATE " + self.score())
     async def futures(self):
@@ -190,7 +220,18 @@ class MM(O.Maker):
                     await ws.send(json.dumps({"id": 1, "cmd": "subscribe", "params": {"channels": ["orderbook_delta", "trade"], "market_ticker": PERP}}))
                     async for raw in ws: self.on_perp(json.loads(raw), time.time())
             except (OSError, websockets.WebSocketException, asyncio.TimeoutError) as e: log(f"futures feed dropped ({type(e).__name__}), reconnecting"); self.P = {"bid": {}, "ask": {}}; await asyncio.sleep(1)
+    async def coinbase_book(self):
+        while True:
+            try:
+                async with websockets.connect("wss://ws-feed.exchange.coinbase.com", ping_interval=20, max_size=None, max_queue=None) as ws:
+                    await ws.send(json.dumps({"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["level2_batch"]}))
+                    async for raw in ws:
+                        self.cbook.on(json.loads(raw), time.time())
+                        if self.cb and self.cbook.mid0 and abs(self.cb - self.cbook.mid0) > self.cbook.BAND - 100: break
+            except Exception as e: log(f"Coinbase order book dropped ({type(e).__name__}), reconnecting")
+            self.cbook.mid0 = None; await asyncio.sleep(1)
     async def run(self):
+        if self.V: self.bt = asyncio.create_task(self.coinbase_book())
         t = asyncio.create_task(self.futures()); log(f"feeds starting, {len(self.V)} paper versions")
         m = asyncio.create_task(super().run()); await asyncio.wait([t, m], return_when=asyncio.FIRST_COMPLETED)
         for x in (t, m):

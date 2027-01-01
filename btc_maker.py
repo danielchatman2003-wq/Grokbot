@@ -136,11 +136,11 @@ class Maker:
             if max(abs(px - max(H)), abs(px - min(H))) > 2.5 * v * math.sqrt(2):
                 if now >= self.quiet_until: self.jumps += 1
                 self.quiet_until, self.why = now + PULL_S, "Coinbase jumped"
-    def fair_raw(self, now, mid):
+    def fair_raw(self, now, mid, tilt=0.0):
         st = self.feed.stats()
         if not st or self.cb is None: return None
         if self.feed.ts != self.seen_ts: self.seen_ts, self.cb_ref = self.feed.ts, self.cb
-        live = st[0] + self.cb - self.cb_ref; left = self.close - now
+        live = st[0] + self.cb - self.cb_ref + tilt; left = self.close - now
         if left > 60: return fair_value(live, st[1], st[2], st[3], self.K, left, mid)["raw"]
         return settle_math(self.feed, live, self.K, self.close, left, max(st[2], st[3]) / math.sqrt(20))
     def think(self, now):
