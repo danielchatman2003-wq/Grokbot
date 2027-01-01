@@ -94,7 +94,7 @@ class HoldMM(TakeMM):
         if int(self.feed.ts) != self.vat: self.vat = int(self.feed.ts); self.vol = self.pulled(usual_move(dict(self.feed.P), self.vat))
         F = [worth(x, self.vol, self.K, left) for x in (px, us, fu or us)] if st and self.vol and px and left > 60 else None
         f, lo, hi = (F[0], min(F), max(F)) if F else (None, None, None)
-        if F: self.look(px, left)
+        if F: self.kalshi_look(px, left)
         for v in self.T: v.think(now, f, lo, hi, self.book, bool(self.late) or not self.book.ready, left)
         if F and now - self.said >= 1 and self.book.ready:
             self.said = now; bb, ba = self.book.best(); o = [x for x in self.T[0].O.values() if x]; w = f"{'Yes' if o[0].buy else 'No'} at {o[0].px if o[0].buy else 100 - o[0].px:.0f}c" if o else "nothing"

@@ -115,7 +115,7 @@ class TakeMM(B.LiveMM):
         try: d = json.load(open(KFILE)); self.kv = d["v"] if time.time() - d["at"] < 7200 else None
         except (OSError, ValueError, KeyError): self.kv = None
     def pulled(self, v): return math.sqrt(v * math.sqrt(self.kv)) if self.PULL and v and self.kv else v
-    def look(self, px, left):
+    def kalshi_look(self, px, left):
         """once a minute, as in the past-window test: each look at Kalshi's price counts 40%, all the earlier ones 60%"""
         k = int(left // 60)
         if not self.PULL or not px or k == self.kmin or not self.book.ready or not 1 <= k <= 13: return
@@ -142,7 +142,7 @@ class TakeMM(B.LiveMM):
         if int(self.feed.ts) != self.vat: self.vat = int(self.feed.ts); self.vol = self.pulled(usual_move(dict(self.feed.P), self.vat))
         F = [worth(x, self.vol, self.K, left) for x in (px, us, fu or us)] if st and self.vol and px and left > FLAT_S else None
         L.fair, L.low, L.high = (F[0], min(F), max(F)) if F else (None, None, None)
-        if F: self.look(px, left)
+        if F: self.kalshi_look(px, left)
         super().think(now)
         if now - self.said >= 1 and L.fair is not None and self.book.ready:
             self.said = now; bb, ba = self.book.best(); print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | fair {L.fair:.1f} ({L.low:.1f} to {L.high:.1f}) | market {bb}/{ba} | BTC {px - self.K:+.1f} from the price to beat (ours {us - self.K:+.1f}, futures {f'{fu - self.K:+.1f}' if fu else '--'}), futures moved {L.push:+.1f} | usual move ${self.vol:.1f} | holding {L.pos:+g}", file=self.flog, flush=True)
