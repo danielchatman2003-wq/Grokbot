@@ -180,6 +180,7 @@ class MM(O.Maker):
             self.side = (self.K, d)
         go = d if d * b > 0 else 0
         return {"any": go, "clear": go if abs(a) >= CLEAR * u and now - self.side_at >= CLEAR_S else 0, "momentum": go if abs(a) >= CLEAR * u and abs(b) >= u else 0}
+    def btc(self, now): return self.feed.live                                                            # the BTC price the direction rules use
     def since(self, now, d):
         """when BTC last changed sides in this window, from the index's history"""
         t = int(now); start = math.ceil(self.close - 900)
@@ -195,7 +196,7 @@ class MM(O.Maker):
             F = self.sig.features(r)
             if F:
                 for f in s: s[f] = sum(w * F[k] for k, w in self.W["futures" if f else "no_futures"].items())
-        b0 = self.feed.P.get(int(self.feed.ts) - 60); a, b = (self.feed.live - self.K, self.feed.live - b0) if b0 and self.feed.live else (0, 0)
+        b0 = self.feed.P.get(int(self.feed.ts) - 60); px = self.btc(now); a, b = (px - self.K, px - b0) if b0 and px else (0, 0)
         self.dirs = self.directions(now, a, b) if b0 and self.feed.live else {}                          # no history yet: no direction, and the clock isn't touched
         t10 = self.cbf - self.sig.ago(now, 10)[C["cbf"]] if self.sig.R else 0.0                          # Coinbase buyers minus sellers, last 10 s, BTC
         for v in self.V: v.flow10 = t10; v.dirn = self.dirs.get(getattr(v, "trend", ""), 0)

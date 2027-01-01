@@ -10,6 +10,7 @@ from kalshi_client import KalshiREST, WS_URL
 
 arg = lambda n, d: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else d
 NAN = float("nan")
+NOW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "benchmark_now.json")       # the latest value, for btc_mm_live.py
 
 async def kalshi(r, S):
     while True:
@@ -32,7 +33,9 @@ async def main():
     while time.time() - t0 < 60 * float(arg("--minutes", 110)):
         await asyncio.sleep(0.2); n = time.time(); z = b.index(n, True)
         if not z or not f.live or n - t0 < 8: continue
-        ours, i = z; kb, ka = S["book"].best(); F = b.fresh(n); rows.append((n, S["c"] - n, S["k"], f.live, f.ts, NAN if kb is None or ka is None else (kb + ka) / 2, ours, i["cap"], i["spacing"], i["depth"], *[F[x].mid() if x in F else NAN for x in B.NAMES]))
+        ours, i = z
+        with open(NOW + ".tmp", "w") as f_: json.dump({"t": n, "v": ours, "n": len(b.fresh(n))}, f_)
+        os.replace(NOW + ".tmp", NOW); kb, ka = S["book"].best(); F = b.fresh(n); rows.append((n, S["c"] - n, S["k"], f.live, f.ts, NAN if kb is None or ka is None else (kb + ka) / 2, ours, i["cap"], i["spacing"], i["depth"], *[F[x].mid() if x in F else NAN for x in B.NAMES]))
         if n - last >= 1: last = n; print(time.strftime("%H:%M:%S", time.gmtime(n)), f"ours {ours:.2f} | real {f.live:.2f} | gap {ours - f.live:+.2f} | {len(F)} exchanges | {i['depth']:.0f} BTC deep | best {i['bid']:.2f}/{i['ask']:.2f}", flush=True)
         if out and len(rows) % 300 == 0: pickle.dump(rows, open(out, "wb"))
     if out: pickle.dump(rows, open(out, "wb"))

@@ -17,6 +17,7 @@ from brti_feeds import iso_ts
 from kalshi_client import KalshiREST, REST_BASE, API_PREFIX, WS_URL, signed_headers
 
 HERE = os.path.dirname(os.path.abspath(__file__)); CSV = os.path.join(HERE, "data", "btcmm_live.csv"); STATE = os.path.join(HERE, "data", "btcmm_live_state.json")
+BENCH, BENCH_LATE, BENCH_OFF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "benchmark_now.json"), 1.0, 60.0     # seconds, dollars
 TAG, SIZE, EXPIRE_S, GAP_S, UNKNOWN_S = "bmm-", 1.0, 30, 0.25, 8.0
 class Halt(Exception): pass
 
@@ -161,11 +162,27 @@ class Live(M.Pro):
             elif not o.want_cancel and (want is None or (o.px > want + EPS if buy else o.px < want - EPS) or abs(o.px - want) > 1 + EPS or now - o.at > EXPIRE_S - 5 or (self.pos and abs(o.n - abs(self.pos)) > 0.005 and (self.pos < 0) == buy)): self.drop(buy)
 
 class LiveMM(M.MM):
-    def __init__(self, rest, feed, weights, live): super().__init__(rest, feed, weights); self.V = []; self.L = live; self.traded = set(); self.t0 = time.time(); self.bad = 0; self.cash0 = None; self.flat_since = time.time()
+    def __init__(self, rest, feed, weights, live): super().__init__(rest, feed, weights); self.V = []; self.L = live; self.traded = set(); self.t0 = time.time(); self.bad = 0; self.cash0 = None; self.flat_since = time.time(); self.bench = self.gap = self.bench_on = None; self.bench_look = self.bench_t = self.gap_at = 0.0
     def think(self, now):
         super().think(now); L = self.L; r = self.now_look; late = self.late
         if r is None: L.drop(True); L.drop(False); return
         L.dirn = self.dirs.get(L.trend, 0); L.think(now, r["mid"], r["sig"], self.spd, self.book, bool(late), self.close - now)
+    def btc(self, now):
+        """our own benchmark (btc_benchmark.py, seven exchanges), lined up with the real index; the real index itself if ours is missing, old or far off"""
+        if now - self.bench_look >= 0.1:
+            self.bench_look = now
+            try: d = json.load(open(BENCH)); t, v, n = float(d["t"]), float(d["v"]), int(d["n"])
+            except (OSError, ValueError, KeyError, TypeError): t = 0.0
+            self.bench = None
+            if now - t <= BENCH_LATE and n >= 4 and self.feed.live:
+                g = v - self.feed.live
+                if self.gap is None or now - self.gap_at > 30: self.gap = g
+                elif t > self.bench_t: self.gap += (1 - math.exp(-(t - self.bench_t) / 60)) * (g - self.gap)
+                self.gap_at = now; self.bench_t = t
+                if abs(g - self.gap) <= BENCH_OFF: self.bench = v - self.gap
+            on = self.bench is not None
+            if on != self.bench_on: self.bench_on = on; log("LIVE BTC price: " + (f"our benchmark ({n} exchanges, lined up by ${-self.gap:+.2f})" if on else "the real index, ours is not usable right now"))
+        return self.feed.live if self.bench is None else self.bench
     def score(self):
         L = self.L; m = lambda a: f"{1000 * statistics.median(a):.0f} ms" if a else "--"
         return f"LIVE: {L.pnl:+.1f}c, {L.n} round trips, {L.won} won, fees {L.fees:.1f}c, holding {L.pos:+g} | order {m(L.lat)}, cancel {m(L.cancels)} (slowest {1000 * max(L.cancels, default=0):.0f} ms, {L.n404} told 'not found yet')"
