@@ -6,7 +6,7 @@ fair  the chance BTC ends over the price to beat: BTC now (half our own benchmar
       how much BTC is moving (high-low range of the last minutes, updated every second, the newest count most), and the time left. On recorded data each told about half of the real index's next 1-3 seconds
 in    Kalshi sells Yes EDGE_C or more under fair: take Yes. It buys Yes EDGE_C or more over fair: take No. No waiting.
       It has to be true with our benchmark alone AND with the futures alone: if one is late, the other says so. A real overshoot still passes
-out   the moment it is bought, a limit sell goes up one spread over what we paid (fees not counted, the user handles those); it stays there
+out   the moment it is bought, a limit sell goes up WIN_C over what we paid (fees not counted, the user handles those); it stays there
 else  the price we could sell at is DROP_C under what we paid (fees not counted): sell at the market. Under 60 s left: sell at the market. No new buy in the last 90 s
 Limits and safety are btc_mm_live.py's: session stop -$3.00, cash floor $2.00, halt + STOP_TRADING on anything unexpected.
 Trades --windows full windows (default 1), from the start of the next one, then ends with STOP_TRADING on.
@@ -20,14 +20,14 @@ from btc_maker import EPS, HI, LO, log
 from btc_value import Feed, fair_value, fee_c, STOP
 
 CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_M, SIZE = 2.0, 90, 60, 3.0, 2.0, 5.0, 1.15
-MAKER, QUOTE_S, SIDE, DROP_C = True, 30, True, 6.0
+MAKER, QUOTE_S, SIDE, DROP_C, WIN_C = True, 30, True, 4.0, 2.0
 class Finished(Exception): pass
 
 class Taker(B.Live):
     def __init__(self, net): super().__init__(net); self.armed, self.buying, self.next_buy, self.gap, self.fair, self.low, self.high, self.push = False, False, 0.0, 1.0, None, None, None, 0.0
     def target(self):
-        """one spread better than what we paid (the spread when we bought, 1c at least). Fees are left out on purpose: the user's call"""
-        return float(min(math.ceil(self.cost + self.gap - EPS), 99) if self.pos > 0 else max(math.floor(self.cost - self.gap + EPS), 1))
+        """WIN_C better than what we paid. Fees are left out on purpose: the user's call"""
+        return float(min(math.ceil(self.cost + WIN_C - EPS), 99) if self.pos > 0 else max(math.floor(self.cost - WIN_C + EPS), 1))
     async def enter(self, d, t, px):
         """take 1 contract now at px or better; whatever doesn't fill at once is gone"""
         f = self.fair
