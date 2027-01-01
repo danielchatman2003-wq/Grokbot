@@ -11,7 +11,9 @@ How it differs from btc_maker.py, which lost in almost every window:
 Same strict paper fills as btc_maker.py (behind the whole line, real trades only), 1 contract, -20c stop.
 Versions: pro; pro-50ms and pro-10ms (the same bot if its orders reached Kalshi faster); pro-wide; no-futures (the same
 bot with the futures taken out); pro-hold (for 15 s after a fill it only sells for 1c or more over cost, unless the
-signals or the stop say get out); live-twin (pro-hold, no new order in the last 90 s, out by 60 s: what btc_mm_live.py does); old-2c (the old bot, as the yardstick).
+signals or the stop say get out); both-sides (pro-hold, no new order in the last 90 s,
+out by 60 s); live-twin (the same, but opens Yes only while BTC is over the price to beat and up over the last minute,
+No only while it is under and down: what btc_mm_live.py does); old-2c (the old bot, as the yardstick).
 usage: python3 btc_mm.py | --report | --fit recording.pkl
 """
 import asyncio, bisect, collections, csv, json, math, os, pickle, sys, time
@@ -31,7 +33,7 @@ N = NormalDist()
 COLS = "t left strike pb pa pbs pas pbn pan pbw paw pf cb cbf br kb ka kbs kas kbn kan kbw kaw kf".split(); C = {k: i for i, k in enumerate(COLS)}
 #             name        latency  width k  futures
 PRO = {"pro": (0.15, 0.7, True), "pro-50ms": (0.05, 0.7, True), "pro-10ms": (0.01, 0.7, True), "pro-wide": (0.15, 1.2, True), "no-futures": (0.15, 0.7, False),
-       "pro-hold": (0.15, 0.7, True, 15.0), "live-twin": (0.15, 0.7, True, 15.0, 90)}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
+       "pro-hold": (0.15, 0.7, True, 15.0), "both-sides": (0.055, 0.7, True, 15.0, 90), "live-twin": (0.055, 0.7, True, 15.0, 90, True)}                                    # + no sale below cost + 1c in the first 15 s; + no new order under 90 s
 
 class Signals:
     """Features in cents (or -1..1), from looks 50 ms apart. The same code runs for the fit and live."""
@@ -67,7 +69,7 @@ class Signals:
         d = [(b - a) ** 2 for a, b in zip(M, M[3:])]; return math.sqrt(sum(d) / len(d)) if len(d) >= 5 else None
 
 class Pro(Version):
-    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last = lat, k, fut, hold, last; self.scratch = False
+    def __init__(self, name, out, lat, k, fut, hold=0.0, last=0, trend=False): super().__init__(name, 0, 0, out); self.lat, self.k, self.fut, self.hold, self.last, self.trend = lat, k, fut, hold, last, trend; self.dirn = 0; self.scratch = False
     def cancel(self, buy, now):
         o = self.O[buy]
         if o and o.dead_at is None: o.dead_at = now + self.lat
@@ -82,6 +84,7 @@ class Pro(Version):
         if bb is None or ba is None or sig is None or speed is None or quiet or left <= MIN_LEFT: return None
         closing = self.pos < 0 if buy else self.pos > 0; fair = mid + sig
         if not closing and (self.pos or left > MAX_LEFT or left <= self.last or (sig <= -LEAN_C if buy else sig >= LEAN_C)): return None
+        if self.trend and not closing and self.dirn != (1 if buy else -1): return None
         m = 0.0 if closing else min(max(1.0 + self.k * speed, 2.0), 15.0)
         w = min(math.floor(fair - m + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(fair + m - EPS), math.floor(bb + EPS) + 1)
         if closing and now - self.at < self.hold: w = min(w, self.cost - 1) if buy else max(w, self.cost + 1)
@@ -138,6 +141,9 @@ class MM(O.Maker):
             F = self.sig.features(r)
             if F:
                 for f in s: s[f] = sum(w * F[k] for k, w in self.W["futures" if f else "no_futures"].items())
+        b0 = self.feed.P.get(int(self.feed.ts) - 60); a, b = (self.feed.live - self.K, self.feed.live - b0) if b0 and self.feed.live else (0, 0)
+        self.dirn = 1 if a > 0 and b > 0 else -1 if a < 0 and b < 0 else 0                                # BTC over the price to beat and rising / under it and falling
+        for v in self.V: v.dirn = self.dirn
         self.late = late; self.now_look = None if r is None else {"mid": mid, "sig": s[True]}            # for btc_mm_live.py
         for v in self.V:
             v.wake(now, self.book)
@@ -158,7 +164,7 @@ class MM(O.Maker):
                     async for raw in ws: self.on_perp(json.loads(raw), time.time())
             except (OSError, websockets.WebSocketException, asyncio.TimeoutError) as e: log(f"futures feed dropped ({type(e).__name__}), reconnecting"); self.P = {"bid": {}, "ask": {}}; await asyncio.sleep(1)
     async def run(self):
-        t = asyncio.create_task(self.futures()); log(f"new market maker on PAPER with Kalshi BTC futures, 1 contract, {len(self.V)} versions")
+        t = asyncio.create_task(self.futures()); log(f"feeds starting, {len(self.V)} paper versions")
         m = asyncio.create_task(super().run()); await asyncio.wait([t, m], return_when=asyncio.FIRST_COMPLETED)
         for x in (t, m):
             if x.done(): x.result()

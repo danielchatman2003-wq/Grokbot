@@ -165,7 +165,7 @@ class LiveMM(M.MM):
     def think(self, now):
         super().think(now); L = self.L; r = self.now_look; late = self.late
         if r is None: L.drop(True); L.drop(False); return
-        L.think(now, r["mid"], r["sig"], self.spd, self.book, bool(late), self.close - now)
+        L.dirn = self.dirn; L.think(now, r["mid"], r["sig"], self.spd, self.book, bool(late), self.close - now)
     def score(self):
         L = self.L; m = lambda a: f"{1000 * statistics.median(a):.0f} ms" if a else "--"
         return f"LIVE: {L.pnl:+.1f}c, {L.n} round trips, {L.won} won, fees {L.fees:.1f}c, holding {L.pos:+g} | order {m(L.lat)}, cancel {m(L.cancels)} (slowest {1000 * max(L.cancels, default=0):.0f} ms, {L.n404} told 'not found yet')"
