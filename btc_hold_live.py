@@ -1,6 +1,6 @@
-"""REAL MONEY, Kalshi KXBTC15M: buy once, then a 40c stop or settlement, 1 contract. The rule is btc_hold.want(): one waiting limit order (post-only, no fee) per
+"""REAL MONEY, Kalshi KXBTC15M: buy once and hold to settlement, 1 contract. The rule is btc_hold.want(): one waiting limit order (post-only, no fee) per
 window, on the favorite, 2c or more under our fair value, from 1 minute in until 2 minutes before the end. Once it
-fills: a market sell if it can only be sold DROP_C or more under what was paid (a jump can go past that), else Kalshi pays 100c or 0c (TAKE_ON: also a sell at 90c). Never a second buy in the same window.
+fills nothing is sold: Kalshi pays 100c or 0c, so a loss is the whole price (STOP_ON: a stop; TAKE_ON: a sell at 90c). Never a second buy in the same window.
 Limits and safety are btc_mm_live.py's: the session stop is the user's loss limit, cash floor $2.00, halt + STOP_TRADING on anything unexpected. Turning the bot off in the middle
 of a window, or a halt, sells what it holds at the market.
 usage: python3 btc_hold_live.py --live [--windows N] [--now] | --loss-limit CENTS | --report
@@ -15,7 +15,7 @@ from btc_take_live import Finished, TakeMM, Taker, arm
 from btc_value import Feed, STOP
 
 CSV = os.path.join(B.HERE, "data", "btchold_live.csv"); QUOTE_S, PAID_S = 30, 300; LIMIT = os.path.join(B.HERE, "data", "btchold_limit.json")
-STOP_ON, TAKE_ON, DROP_C, TAKE_C, QUIT_S = True, False, 40.0, 90, 5      # the user's rule: a stop DROP_C under what was paid, else hold to settlement. TAKE_ON: also a waiting sell at TAKE_C. No selling in the last QUIT_S
+STOP_ON, TAKE_ON, DROP_C, TAKE_C, QUIT_S = False, False, 40.0, 90, 5      # both off, the user's rule: hold to settlement. STOP_ON: a stop DROP_C under what was paid. TAKE_ON: also a waiting sell at TAKE_C. No selling in the last QUIT_S
 
 class Holder(Taker):
     """one buy per window; then a waiting sell at TAKE_C, a market sell if it drops DROP_C, or settlement"""
