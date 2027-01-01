@@ -1,0 +1,92 @@
+"""REAL MONEY, Kalshi KXBTC15M: buy first by TAKING, then sell with a waiting limit order. 1 contract.
+
+in    BTC (our own benchmark) is past the price to beat and still moving that way over the last minute: take that side at once, no waiting
+out   the moment it is bought, a limit sell goes up at the first price that leaves PROFIT_C after the buying fee; it stays there
+else  down 20c counting fees: sell at the market. Under 60 s left: sell at the market. No new buy in the last 90 s
+Limits and safety are btc_mm_live.py's: session stop -$3.00, cash floor $2.00, halt + STOP_TRADING on anything unexpected.
+Trades --windows full windows (default 1), from the start of the next one, then ends with STOP_TRADING on.
+usage: python3 btc_take_live.py --live [--windows N] | --report
+"""
+import asyncio, csv, json, math, os, sys, time, uuid
+import btc_maker as O
+import btc_mm as M
+import btc_mm_live as B
+from btc_maker import EPS, HI, LO, STOP_C, log
+from btc_value import Feed, fee_c, STOP
+
+CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); PROFIT_C, AGAIN_S, LAST_S, FLAT_S = 1.0, 2.0, 90, 60
+class Finished(Exception): pass
+
+class Taker(B.Live):
+    def __init__(self, net): super().__init__(net); self.trend, self.armed, self.buying, self.next_buy = "any", False, False, 0.0
+    def target(self):
+        """first whole cent that leaves PROFIT_C after the buying fee (selling with a waiting order is free)"""
+        f = self.efee / max(self.first, 0.01)
+        return float(min(math.ceil(self.cost + f + PROFIT_C - EPS), 99) if self.pos > 0 else max(math.floor(self.cost - f - PROFIT_C + EPS), 1))
+    async def enter(self, d, t, px):
+        """take 1 contract now, paying at most 1c past the best price; whatever doesn't fill at once is gone"""
+        try:
+            b = {"ticker": t, "client_order_id": B.TAG + str(uuid.uuid4()), "side": "bid" if d > 0 else "ask", "count": f"{B.SIZE:.2f}", "price": f"{min(max(px + d, 1), 99) / 100:.4f}", "time_in_force": "immediate_or_cancel",
+                 "self_trade_prevention_type": "taker_at_cross", "exchange_index": self.xi}
+            try: st, r, dt = await self.call(self.net.send, "POST", "/portfolio/events/orders", b)
+            except Exception as e: raise B.Halt(f"no answer to a buy ({type(e).__name__})")
+            self.lat.append(dt); self.next_buy = time.time() + AGAIN_S
+            if st == 429: return
+            if st >= 300: raise B.Halt(f"buy rejected: {st} {json.dumps(r)[:160]}")
+            self.early.pop(r["order_id"], None); k = float(r.get("fill_count") or 0)
+            if k >= 0.005: self.change(d * k, 100 * float(r["average_fill_price"]), 100 * k * float(r.get("average_fee_paid") or 0), f"took {'Yes' if d > 0 else 'No'}, seen at {px:.0f}c, {1000 * dt:.0f} ms")
+            else: log(f"LIVE missed: the {px:.0f}c price was gone")
+        finally: self.buying = False
+    def think(self, now, mid, sig, speed, book, quiet, left):
+        bb, ba = self.best = book.best(); self.left = left
+        if self.dead: self.drop(True); self.drop(False); return
+        if self.exiting or self.buying or bb is None or ba is None: return
+        if abs(self.pos) >= 0.005:
+            self.next_buy = now + AGAIN_S
+            d = 1 if self.pos > 0 else -1; px = bb if d > 0 else ba; buy = d < 0; o = self.S[buy]; q = abs(self.pos)
+            why = "stop" if d * (px - self.cost) - self.efee / max(self.first, 0.01) - fee_c(px) <= STOP_C else "end of window" if left < FLAT_S else ""
+            if why:
+                if now >= self.retry_exit: self.exiting = True; self.go(self.take(why, self.t))
+                return
+            w = self.target()
+            if o is None and now >= self.next_at[buy]:
+                w = max(w, math.floor(bb) + 1.0) if d > 0 else min(w, math.ceil(ba) - 1.0)                # already past it: wait one tick better, never pay to get out with a profit
+                if 1 <= w <= 99: B.EXPIRE_S = int(left) - 10; self.S[buy] = o = B.Ord(buy, w, round(q, 2), now); self.next_at[buy] = now + B.GAP_S; self.go(self.place(o, self.t)); log(f"LIVE limit {'sell' if d > 0 else 'buy back'} up at {w:.0f}c (cost {self.cost:.1f}c, fee {self.efee:.2f}c)")
+            elif o and not o.want_cancel and (d * (o.px - w) > 1 + EPS and d * (px - o.px) < -1 or abs(o.n - o.got() - q) > 0.005 and o.state == "resting"): self.drop(buy)
+            return
+        if any(self.S.values()): self.drop(True); self.drop(False); return
+        if not self.armed or quiet or not self.fills_ok or now < self.next_buy or not LAST_S < left <= 899 or not self.dirn: return
+        px = ba if self.dirn > 0 else bb
+        if LO <= px <= HI: self.buying = True; self.go(self.enter(self.dirn, self.t, px))
+
+class TakeMM(B.LiveMM):
+    def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows
+    async def window(self, m):
+        full = B.iso_ts(m["close_time"]) - 900 >= self.t0 - 3; self.L.armed = full
+        log(f"LIVE window {m['ticker'][-15:]}: " + (f"trading it from the start, price to beat {m['floor_strike']}" if full else "already started, only watching; trading starts with the next one"))
+        await super().window(m); self.L.armed = False; self.todo -= full
+        if self.todo <= 0: raise Finished("the window you wanted to watch is over")
+
+def arm(why):
+    with open(STOP, "a") as f: f.write(f"armed {time.strftime('%FT%TZ', time.gmtime())}: {why}\n")
+
+def main():
+    O.THINK_S = 0.01; O.SECONDS = "btctake_seconds.log"; B.CSV = CSV; n = int(sys.argv[sys.argv.index("--windows") + 1]) if "--windows" in sys.argv else 1
+    if os.path.exists(STOP): sys.exit("STOP_TRADING is on: not starting. " + open(STOP).read().strip()[-200:])
+    net = B.Net(); mm = TakeMM(net.r, Feed(), json.load(open(M.WEIGHTS)), Taker(net), windows=n); why = None
+    try: why = asyncio.run(mm.go_live(15 * n + 17)); arm(why); log(f"LIVE stopping: {why}")
+    except Finished as e: why = str(e); arm(why); log(f"LIVE stopping: {why}")
+    except BaseException as e: why = f"{type(e).__name__}: {str(e)[:200]}"; arm(why); log(f"LIVE HALT, STOP_TRADING armed: {why}")
+    finally:
+        if mm.cash0 is not None: mm.clean()
+    log(f"TAKER STOPPED (live): {why}"); os._exit(0)
+
+def report():
+    R = list(csv.DictReader(open(CSV))) if os.path.exists(CSV) else []; p = [float(r["pnl_c"]) for r in R]; f = sum(float(r["fee_c"]) for r in R)
+    print(f"TAKE FIRST, LIVE: {len(R)} round trips, {sum(x > EPS for x in p)} won, total {sum(p):+.2f}c, before fees {sum(p) + f:+.2f}c, fees {f:.2f}c")
+    for r in R: print("  ", r["time"][11:19], r["side"], r["entry_c"], "->", r["exit_c"], r["how"], f"{r['held_s']}s fee {r['fee_c']} net {r['pnl_c']}")
+
+if __name__ == "__main__":
+    if "--report" in sys.argv: report()
+    elif "--live" in sys.argv: main()
+    else: print(__doc__)

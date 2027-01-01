@@ -42,7 +42,7 @@ class Live(M.Pro):
     """One real trader: same rules as the paper twin, real orders instead of pretend ones."""
     def __init__(self, net, xi_cash=True):
         super().__init__("LIVE", None, *M.PRO["live-twin"]); self.net = net; self.S = {True: None, False: None}; self.t = None; self.xi = 2; self.pos = 0.0; self.exiting = False; self.dead = None
-        self.pool = concurrent.futures.ThreadPoolExecutor(8); self.tasks = set(); self.trades_seen = set(); self.next_at = {True: 0.0, False: 0.0}; self.lat = []; self.cancels = []; self.n404 = 0; self.fills_ok = False; self.moved_at = 0.0; self.left = 0.0; self.retry_exit = 0.0; self.early = {}
+        self.pool = concurrent.futures.ThreadPoolExecutor(8); self.tasks = set(); self.trades_seen = set(); self.next_at = {True: 0.0, False: 0.0}; self.lat = []; self.cancels = []; self.n404 = 0; self.fills_ok = False; self.moved_at = 0.0; self.left = 0.0; self.retry_exit = 0.0; self.early = {}; self.efee = 0.0
         s = json.load(open(STATE)) if os.path.exists(STATE) else {}; self.pnl = s.get("pnl_c", 0.0); self.n, self.won, self.fees = s.get("n", 0), s.get("won", 0), s.get("fees", 0.0)
     def save(self):
         with open(STATE + ".tmp", "w") as f: json.dump({"pnl_c": self.pnl, "n": self.n, "won": self.won, "fees": self.fees, "pos": self.pos, "ticker": self.t}, f)
@@ -66,7 +66,8 @@ class Live(M.Pro):
         if abs(self.pos) < 0.005 or self.pos * d > 0:                                   # opening (or the rest of a partial fill)
             if abs(self.pos) < 0.005: self.at, self.cost, self.part, self.first = now, px, 0.0, 0.0
             else: self.cost = (self.cost * abs(self.pos) + px * abs(d)) / (abs(self.pos) + abs(d))
-            self.pos = round(self.pos + d, 4); self.first = max(self.first, abs(self.pos))
+            if abs(self.pos) < 0.005: self.efee = 0.0
+            self.pos = round(self.pos + d, 4); self.first = max(self.first, abs(self.pos)); self.efee += fee; self.part -= fee; self.pnl -= fee; self.fees += fee      # bought by taking: that fee counts too
         else:
             k = min(abs(d), abs(self.pos)); s = 1 if self.pos > 0 else -1; g = k * s * (px - self.cost) - fee; self.part += g; self.pnl += g; self.fees += fee; self.pos = round(self.pos - s * k, 4)
             if abs(self.pos) < 0.005:
@@ -80,7 +81,7 @@ class Live(M.Pro):
         with open(CSV, "a", newline="") as f:
             w = csv.writer(f)
             if new: w.writerow(["time", "ticker", "version", "side", "entry_c", "exit_c", "how", "held_s", "left_s", "fee_c", "pnl_c"])
-            w.writerow([time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), self.t, "live", "yes" if s > 0 else "no", round(self.cost, 2), round(px, 2), how, round(now - self.at, 1), round(self.left), round(fee, 3), round(self.part, 3)])
+            w.writerow([time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), self.t, "live", "yes" if s > 0 else "no", round(self.cost, 2), round(px, 2), how, round(now - self.at, 1), round(self.left), round(fee + self.efee, 3), round(self.part, 3)])
     def on_fill(self, m):
         cid, k = m.get("client_order_id") or "", m["trade_id"]
         if k in self.trades_seen: return
