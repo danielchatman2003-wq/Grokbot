@@ -21,6 +21,7 @@ from btc_value import Feed, fair_value, fee_c, STOP
 
 CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_M, SIZE = 2.0, 90, 60, 3.0, 2.0, 5.0, 1.15
 MAKER, QUOTE_S, SIDE, DROP_C, WIN_C = True, 30, True, 4.0, 2.0
+LATE_S = 20                     # a window counts as full if the bot started no more than this many seconds into it
 class Finished(Exception): pass
 
 class Taker(B.Live):
@@ -121,7 +122,7 @@ class TakeMM(B.LiveMM):
         if now - self.said >= 1 and L.fair is not None and self.book.ready:
             self.said = now; bb, ba = self.book.best(); print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | fair {L.fair:.1f} ({L.low:.1f} to {L.high:.1f}) | market {bb}/{ba} | BTC {px - self.K:+.1f} from the price to beat (ours {us - self.K:+.1f}, futures {f'{fu - self.K:+.1f}' if fu else '--'}), futures moved {L.push:+.1f} | usual move ${self.vol:.1f} | holding {L.pos:+g}", file=self.flog, flush=True)
     async def window(self, m):
-        full = B.iso_ts(m["close_time"]) - 900 >= self.t0 - 3; self.L.armed = full
+        full = B.iso_ts(m["close_time"]) - 900 >= self.t0 - LATE_S; self.L.armed = full
         log(f"LIVE window {m['ticker'][-15:]}: " + (f"trading it from the start, price to beat {m['floor_strike']}" if full else "already started, only watching; trading starts with the next one"))
         await super().window(m); self.L.armed = False; self.todo -= full
         if self.todo <= 0: raise Finished("the window you wanted to watch is over")
