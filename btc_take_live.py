@@ -1,7 +1,7 @@
 """REAL MONEY, Kalshi KXBTC15M: buy first by TAKING, then sell with a waiting limit order. 1 contract.
 
 fair  the chance BTC ends over the price to beat: BTC now (half our own benchmark, half Kalshi's BTC futures, both lined up with the real index),
-      how much BTC usually moves, and the time left. On recorded data each told about half of the real index's next 1-3 seconds
+      how much BTC moves (half the last 2 minutes, half the last 10, so a burst counts right away), and the time left. On recorded data each told about half of the real index's next 1-3 seconds
 in    Kalshi sells Yes EDGE_C or more under fair: take Yes. It buys Yes EDGE_C or more over fair: take No. No waiting.
       It has to be true with our benchmark alone AND with the futures alone: if one is late, the other says so. A real overshoot still passes
 out   the moment it is bought, a limit sell goes up one spread over what we paid (fees not counted, the user handles those); it stays there
@@ -65,8 +65,17 @@ class Taker(B.Live):
         lim = min(px + 1, math.floor(lo - EDGE_C + EPS)) if d > 0 else max(px - 1, math.ceil(hi + EDGE_C - EPS))      # up to 1c worse, while it still has the edge
         self.buying = True; self.gap = max(1.0, ba - bb); self.go(self.enter(d, self.t, float(max(lim, px) if d > 0 else min(lim, px))))
 
+def usual_move(P, t, spans=(120, 600)):
+    """dollars BTC's next-minute average usually lands from now, from 5-second moves over each span, blended; P = {second: price}"""
+    v = []
+    for w in spans:
+        d = [(P[s] - P[s - 5]) ** 2 / 5 for s in range(t - w + 5, t + 1) if s in P and s - 5 in P]
+        if len(d) < 0.8 * w - 10: return None
+        v.append(sum(d) / len(d))
+    return math.sqrt(20 * max(sum(v) / len(v), 0.05))
+
 class TakeMM(B.LiveMM):
-    def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows; self.said = 0.0; self.fgap = None; self.fat = 0.0; self.fh = collections.deque(); self.flog = open(os.path.join(B.HERE, "data", "btctake_fair.log"), "a")
+    def __init__(self, *a, windows=1): super().__init__(*a); self.todo = windows; self.said = 0.0; self.vat, self.vol = 0, None; self.fgap = None; self.fat = 0.0; self.fh = collections.deque(); self.flog = open(os.path.join(B.HERE, "data", "btctake_fair.log"), "a")
     def futures_btc(self, now):
         """BTC as Kalshi's futures have it, lined up with the real index over the last minute or so; None = no fresh futures. Also keeps their last PUSH_S move"""
         b, a = self.P["bid"], self.P["ask"]; L = self.L; L.push = 0.0
@@ -80,11 +89,12 @@ class TakeMM(B.LiveMM):
         return f - self.fgap
     def think(self, now):
         st, us, left = self.feed.stats(), self.btc(now), self.close - now; L = self.L; fu = self.futures_btc(now); px = (us + fu) / 2 if us and fu else us
-        F = [fair_value(x, st[1], st[2], st[3], self.K, left, 0.0)["raw"] for x in (px, us, fu or us)] if st and px and left > FLAT_S else None
+        if int(self.feed.ts) != self.vat: self.vat = int(self.feed.ts); self.vol = usual_move(dict(self.feed.P), self.vat)
+        F = [fair_value(x, st[1], self.vol, self.vol, self.K, left, 0.0)["raw"] for x in (px, us, fu or us)] if st and self.vol and px and left > FLAT_S else None
         L.fair, L.low, L.high = (F[0], min(F), max(F)) if F else (None, None, None)
         super().think(now)
         if now - self.said >= 1 and L.fair is not None and self.book.ready:
-            self.said = now; bb, ba = self.book.best(); print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | fair {L.fair:.1f} ({L.low:.1f} to {L.high:.1f}) | market {bb}/{ba} | BTC {px - self.K:+.1f} from the price to beat (ours {us - self.K:+.1f}, futures {f'{fu - self.K:+.1f}' if fu else '--'}), futures moved {L.push:+.1f} | holding {L.pos:+g}", file=self.flog, flush=True)
+            self.said = now; bb, ba = self.book.best(); print(time.strftime("%H:%M:%S", time.gmtime(now)), f"{left:.0f}s left | fair {L.fair:.1f} ({L.low:.1f} to {L.high:.1f}) | market {bb}/{ba} | BTC {px - self.K:+.1f} from the price to beat (ours {us - self.K:+.1f}, futures {f'{fu - self.K:+.1f}' if fu else '--'}), futures moved {L.push:+.1f} | usual move ${self.vol:.1f} | holding {L.pos:+g}", file=self.flog, flush=True)
     async def window(self, m):
         full = B.iso_ts(m["close_time"]) - 900 >= self.t0 - 3; self.L.armed = full
         log(f"LIVE window {m['ticker'][-15:]}: " + (f"trading it from the start, price to beat {m['floor_strike']}" if full else "already started, only watching; trading starts with the next one"))
