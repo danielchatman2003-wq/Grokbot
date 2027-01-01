@@ -7,7 +7,7 @@ fair  the chance BTC ends over the price to beat: BTC now (half our own benchmar
 in    Kalshi sells Yes EDGE_C or more under fair: take Yes. It buys Yes EDGE_C or more over fair: take No. No waiting.
       It has to be true with our benchmark alone AND with the futures alone: if one is late, the other says so. A real overshoot still passes
 out   the moment it is bought, a limit sell goes up one spread over what we paid (fees not counted, the user handles those); it stays there
-else  down 20c counting fees: sell at the market. Under 60 s left: sell at the market. No new buy in the last 90 s
+else  the price we could sell at is DROP_C under what we paid (fees not counted): sell at the market. Under 60 s left: sell at the market. No new buy in the last 90 s
 Limits and safety are btc_mm_live.py's: session stop -$3.00, cash floor $2.00, halt + STOP_TRADING on anything unexpected.
 Trades --windows full windows (default 1), from the start of the next one, then ends with STOP_TRADING on.
 usage: python3 btc_take_live.py --live [--windows N] | --report
@@ -16,11 +16,11 @@ import asyncio, collections, csv, json, math, os, sys, time, uuid
 import btc_maker as O
 import btc_mm as M
 import btc_mm_live as B
-from btc_maker import EPS, HI, LO, STOP_C, log
+from btc_maker import EPS, HI, LO, log
 from btc_value import Feed, fair_value, fee_c, STOP
 
 CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_M, SIZE = 2.0, 90, 60, 3.0, 2.0, 5.0, 1.15
-MAKER, QUOTE_S, SIDE = True, 30, True
+MAKER, QUOTE_S, SIDE, DROP_C = True, 30, True, 6.0
 class Finished(Exception): pass
 
 class Taker(B.Live):
@@ -65,7 +65,7 @@ class Taker(B.Live):
         if abs(self.pos) >= 0.005:
             self.next_buy = now + AGAIN_S; self.drop(self.pos > 0)                                            # the rest of a half-filled buy
             d = 1 if self.pos > 0 else -1; px = bb if d > 0 else ba; buy = d < 0; o = self.S[buy]; q = abs(self.pos)
-            why = "stop" if d * (px - self.cost) - self.efee / max(self.first, 0.01) - fee_c(px) <= STOP_C else "end of window" if left < FLAT_S else ""
+            why = "stop" if d * (px - self.cost) <= -DROP_C + EPS else "end of window" if left < FLAT_S else ""
             if why:
                 if now >= self.retry_exit: self.exiting = True; self.go(self.take(why, self.t))
                 return
