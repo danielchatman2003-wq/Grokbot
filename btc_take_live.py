@@ -1,6 +1,6 @@
 """REAL MONEY, Kalshi KXBTC15M: fair value market maker, 1 contract. With MAKER on, both getting in and getting out are waiting limit orders
 (post-only, no fee): a buy of Yes waits EDGE_C or more under fair and a sell of Yes (= buying No) EDGE_C or more over it, as close to the market as that
-allows, and both move with fair value. Only the stop and the end of the window sell at the market. With MAKER off it gets in by taking:
+allows, and both move with fair value. Only BTC's side of the price to beat is bought (SIDE), so one order waits at a time. Only the stop and the end of the window sell at the market. With MAKER off it gets in by taking:
 
 fair  the chance BTC ends over the price to beat: BTC now (half our own benchmark, half Kalshi's BTC futures, both lined up with the real index),
       how much BTC is moving (high-low range of the last minutes, updated every second, the newest count most), and the time left. On recorded data each told about half of the real index's next 1-3 seconds
@@ -20,7 +20,7 @@ from btc_maker import EPS, HI, LO, STOP_C, log
 from btc_value import Feed, fair_value, fee_c, STOP
 
 CSV = os.path.join(B.HERE, "data", "btctake_live.csv"); AGAIN_S, LAST_S, FLAT_S, EDGE_C, PUSH_S, HALF_M, SIZE = 2.0, 90, 60, 3.0, 2.0, 5.0, 1.15
-MAKER, QUOTE_S = True, 30
+MAKER, QUOTE_S, SIDE = True, 30, True
 class Finished(Exception): pass
 
 class Taker(B.Live):
@@ -43,6 +43,10 @@ class Taker(B.Live):
             if k >= 0.005: self.change(d * k, 100 * float(r["average_fill_price"]), 100 * k * float(r.get("average_fee_paid") or 0), f"took {'Yes' if d > 0 else 'No'}, fair {f:.1f}c, {1000 * dt:.0f} ms")
             else: log(f"LIVE missed: the {px:.0f}c price was gone")
         finally: self.buying = False
+    def allowed(self, yes):
+        """the user's rule: get into Yes only with BTC over the price to beat, into No only with it under. Fair is over 50c exactly when BTC is over, and both
+        our benchmark and the futures have to say so; if they disagree, neither side is allowed"""
+        return not SIDE or (self.low > 50 + EPS if yes else self.high < 50 - EPS)
     def quote(self, now, bb, ba, quiet, left):
         """holding nothing: keep one waiting buy and one waiting sell around fair value"""
         on = self.armed and not quiet and self.fills_ok and LAST_S < left <= 899 and self.fair is not None; self.gap = max(1.0, ba - bb)
@@ -50,7 +54,7 @@ class Taker(B.Live):
             w, o = None, self.S[buy]
             if on:
                 w = float(min(math.floor(self.low - EDGE_C + EPS), math.ceil(ba - EPS) - 1) if buy else max(math.ceil(self.high + EDGE_C - EPS), math.floor(bb + EPS) + 1))
-                if not LO <= (w if buy else 100 - w) <= HI: w = None
+                if not LO <= (w if buy else 100 - w) <= HI or not self.allowed(buy): w = None
             if o is None:
                 if w is not None and now >= self.next_at[buy] and now >= self.next_buy: B.EXPIRE_S = QUOTE_S; self.S[buy] = o = B.Ord(buy, w, B.SIZE, now); self.next_at[buy] = now + B.GAP_S; self.go(self.place(o, self.t))
             elif not o.want_cancel and (w is None or (o.px > w + EPS if buy else o.px < w - EPS) or abs(o.px - w) > 1 + EPS or now - o.at > QUOTE_S - 5): self.drop(buy)      # too eager, too far, or about to expire
@@ -76,7 +80,7 @@ class Taker(B.Live):
         if not self.armed or quiet or not self.fills_ok or now < self.next_buy or not LAST_S < left <= 899 or self.fair is None: return
         lo, hi = self.low, self.high                                                                  # Yes's worth by the lower and the higher of the two
         d = 1 if lo - ba >= EDGE_C - EPS else -1 if bb - hi >= EDGE_C - EPS else 0; px = ba if d > 0 else bb
-        if not d or not LO <= px <= HI: return
+        if not d or not LO <= px <= HI or not self.allowed(d > 0): return
         lim = min(px + 1, math.floor(lo - EDGE_C + EPS)) if d > 0 else max(px - 1, math.ceil(hi + EDGE_C - EPS))      # up to 1c worse, while it still has the edge
         self.buying = True; self.gap = max(1.0, ba - bb); self.go(self.enter(d, self.t, float(max(lim, px) if d > 0 else min(lim, px))))
 
