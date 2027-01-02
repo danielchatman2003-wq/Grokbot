@@ -58,7 +58,7 @@ class Loader:
                 if p is not None: self.s["done"] = True; L["sold"] = p; self.save(); log(f"SOLD THE LOAD: 1 {L['side']} at {p:g}c, paid {L['paid']:g}c. The pair stays. No more loading. | {line}"); self.check()
         elif not L and on and not d.get("is_under_review") and not d.get("pending_try"):
             pace = CENTRE * (1 - left); side = "yes" if pts > pace else "no" if left <= 55 / 60 and pts < pace else None; ok = False
-            if side: st, b, a = Q[side]; ok = st == "active" and ZONE[side][0] <= a <= ZONE[side][1] and a - b <= 4 and F[side] >= a
+            if side: st, b, a = Q[side]; ok = st == "active" and ZONE[side][0] <= a <= ZONE[side][1] and a - b <= 4 and a <= F[side] <= a + 15      # further off than 15c: our number is more likely wrong than the market
             if not ok: self.since = None
             else:
                 if not self.since or self.since[0] != side: self.since = (side, now)
