@@ -1,7 +1,7 @@
 """REAL MONEY: the two-sided sports maker of sports_maker.py with real orders, small.
 
 Same idea: never predict the game, rest a buy 1c above the best bid and a sell 1c below the best ask in sports markets with no maker fee and a wide
-gap, move them when the book changes, pull both for PULL_S seconds after a jump. Our own orders are left out when it reads the book.
+gap, move them when the book changes, and take no new trades for PULL_S seconds after a jump (the offer to get out of what we hold stays up). Our own orders are left out when it reads the book.
 Limits: LOT contract per order, CAP held per market, MARKETS markets, one per game. Every order is post-only and dies by itself after a minute.
 Ends, cancels everything and sells what it holds when: time is up, told to stop, or the run is down LOSS_LIMIT.
 On a rejected order, unknown fill, count that doesn't match Kalshi's, or any error it also arms STOP_TRADING. Nothing restarts it.
@@ -14,7 +14,7 @@ from mm_live import Net, Order, Halt, log
 from sports_maker import cents, iso, Market as Book
 from kalshi_client import KalshiREST, WS_URL
 
-LOT, CAP, MARKETS, GAP, MAX_GAP, JUMP, PULL_S, LOSS_LIMIT = 1, 2, 5, 3.0, 15.0, 1.5, 30.0, 500.0      # LOSS_LIMIT in cents
+LOT, CAP, MARKETS, GAP, MAX_GAP, JUMP, PULL_S, LOSS_LIMIT = 1, 2, 5, 3.0, 15.0, 1.5, 5.0, 500.0      # LOSS_LIMIT in cents
 TAG, EXPIRE_S, GAP_S, UNKNOWN_S, WRITES, RESCAN_S, SHARD = "sm-", 60, 0.3, 8.0, 10.0, 300, 0
 SKIP = ("CS2", "LOL", "VALORANT", "DOTA", "ESPORT", "EBASKET", "EFOOTBALL", "ESOCCER", "EFC", "COD", "ROCKET", "OVERWATCH", "RAINBOW", "R6", "CRICKET", "IPL", "T20", "ODI", "DART")
 HERE = os.path.dirname(os.path.abspath(__file__)); STOP = os.path.join(HERE, "STOP_TRADING"); FILLS, RUNS = (os.path.join(HERE, "data", "sports_live_" + x) for x in ("fills.csv", "runs.csv"))
@@ -36,8 +36,8 @@ class M:
 
     def want(self, b, a, now):
         """(buy Yes at, sell Yes at), None where we should have nothing waiting"""
-        if self.off or not self.book.ready or b is None or a is None or a <= b or now < self.until: return None, None
-        gap, mid, h = a - b, (a + b) / 2, self.pos; ok = GAP - 1e-9 <= gap <= MAX_GAP and 5 <= mid <= 95
+        if self.off or not self.book.ready or b is None or a is None or a <= b: return None, None
+        gap, mid, h = a - b, (a + b) / 2, self.pos; ok = now >= self.until and GAP - 1e-9 <= gap <= MAX_GAP and 5 <= mid <= 95
         B = b + 1 if ok and h <= CAP - LOT + .005 else None; A = a - 1 if ok and h >= -CAP + LOT - .005 else None
         if h >= LOT - .005: A = a - 1 if gap >= 2 else a              # holding Yes: always offer it
         if h <= -LOT + .005: B = b + 1 if gap >= 2 else b             # holding No: always bid for it back
