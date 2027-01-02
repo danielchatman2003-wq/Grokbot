@@ -16,7 +16,7 @@ from sports_maker import cents, iso, Market as Book
 from kalshi_client import KalshiREST, WS_URL
 
 LOT, CAP, MARKETS, GAP, MAX_GAP, JUMP, PULL_S, LOSS_LIMIT = 1, 2, 5, 3.0, 15.0, 1.5, 5.0, 500.0      # LOSS_LIMIT in cents
-STOP_C, STOP_HOLD_S, STOP_REST_S = 20.0, 1.5, 300.0      # out at the market when the middle price has been 20c against what we paid for 1.5 seconds; then no trades there for 5 minutes
+STOP_C, STOP_HOLD_S, STOP_REST_S = 8.0, 1.5, 300.0      # out at the market when the middle price has been 8c against what we paid for 1.5 seconds; then no trades there for 5 minutes
 TAG, EXPIRE_S, GAP_S, UNKNOWN_S, WRITES, RESCAN_S, SHARD = "sm-", 60, 0.3, 8.0, 10.0, 300, 0
 SKIP = ("CS2", "LOL", "VALORANT", "DOTA", "ESPORT", "EBASKET", "EFOOTBALL", "ESOCCER", "EFC", "COD", "ROCKET", "OVERWATCH", "RAINBOW", "R6", "CRICKET", "IPL", "T20", "ODI", "DART")
 HERE = os.path.dirname(os.path.abspath(__file__)); STOP = os.path.join(HERE, "STOP_TRADING"); FILLS, RUNS = (os.path.join(HERE, "data", "sports_live_" + x) for x in ("fills.csv", "runs.csv"))
