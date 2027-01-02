@@ -177,7 +177,8 @@ class Live(P.Maker):
             if wrong >= 3: self.halt(f"Kalshi says we hold {h:+g}, we count {mine:+g}")
     def new_window(self): super().new_window(); self.open = None; self.strange = {}
 
-async def run(windows, net=None, feed=None, cb=None):
+async def run(windows, net=None, feed=None, cb=None, fresh=False):
+    """fresh: sit out the window in progress, so volatility has real prices behind it before the first order"""
     f = feed or Feed(); cb = cb or Coinbase(log); net = net or Net(f.rest); L = Live(f, cb, net); loop = asyncio.get_running_loop(); stop = loop.create_future(); plain = f.on
     for s in (signal.SIGTERM, signal.SIGINT): loop.add_signal_handler(s, lambda: stop.done() or stop.set_result(1))
     h, o = await L.call(net.holding), await L.call(net.resting)
@@ -215,7 +216,7 @@ async def run(windows, net=None, feed=None, cb=None):
                 log(f"LIVE WINDOW {t[-15:]} finished {r}: {sum(x[3] for x in fills):g} contracts, settled {pos:+g} Yes, fees {fee:.1f}c, {pnl:+.0f}c after fees | run {L.total:+.0f}c, order time {sorted(L.ms)[len(L.ms) // 2] if L.ms else 0:.0f} ms"); L.new_window(); t = None
                 if L.total <= -LOSS_LIMIT: why = f"loss limit: {L.total:+.0f}c"; break
                 if done >= windows: why = "finished"; break
-            if f.m and f.left > P.CUTOFF + 30 and t is None: t = f.ticker; L.new_window(); L.go(begin(t))
+            if f.m and f.left > (840 if fresh and not done else P.CUTOFF + 30) and t is None: t = f.ticker; L.new_window(); L.go(begin(t))
             L.guard(now); L.cutoff(now)
             if t and now - f.at > 2: L.think(now)                                        # the feed has gone quiet: this pulls the orders
             if int(now) != tick: tick = int(now); print(time.strftime("%H:%M:%S", time.gmtime()), L.line(), file=sec, flush=True)
@@ -243,7 +244,7 @@ if __name__ == "__main__":
     if "--report" in sys.argv: report()
     elif "--live" in sys.argv:
         if os.path.exists(STOP): sys.exit("STOP_TRADING is on: not starting. " + open(STOP).read().strip()[-200:])
-        try: asyncio.run(run(int(sys.argv[sys.argv.index("--windows") + 1]) if "--windows" in sys.argv else 4))
+        try: asyncio.run(run(int(sys.argv[sys.argv.index("--windows") + 1]) if "--windows" in sys.argv else 4, fresh=True))
         except Halt as e:
             with open(STOP, "a") as x: x.write(f"armed {time.strftime('%FT%TZ', time.gmtime())}: {e}\n")
             log(f"LIVE did not start: {e}")
