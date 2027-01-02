@@ -1,8 +1,8 @@
 """REAL MONEY: the two-sided sports maker of sports_maker.py with real orders, small.
 
-Same idea: never predict the game, rest a buy 1c above the best bid and a sell 1c below the best ask in sports markets with no maker fee and a wide
-gap, move them when the book changes, and take no new trades for PULL_S seconds after a jump (the offer to get out of what we hold stays up). Our own orders are left out when it reads the book.
-Limits: LOT contract per order, CAP held per market, MARKETS markets, one per game. Every order is post-only and dies by itself after a minute.
+Same idea: never predict the game, rest a buy and a sell in the busiest live sports markets with no maker fee (1c better than everyone else when the
+gap is 3c or more, otherwise at the best price), collect the gap, move them when the book changes, and take no new trades for PULL_S seconds after a jump (the offer to get out of what we hold stays up). Our own orders are left out when it reads the book.
+Limits: LOT contract per order, CAP held per market, MARKETS markets, PER_GAME in one game, only games going on now. Every order is post-only and dies by itself after a minute.
 A holding that goes STOP_C against us is closed at the best price there is.
 Ends, cancels everything and sells what it holds when: time is up, told to stop, or the run is down LOSS_LIMIT.
 On a rejected order, unknown fill, count that doesn't match Kalshi's, or any error it also arms STOP_TRADING. Nothing restarts it.
@@ -15,9 +15,9 @@ from mm_live import Net, Order, Halt, log
 from sports_maker import cents, iso, Market as Book
 from kalshi_client import KalshiREST, WS_URL
 
-LOT, CAP, MARKETS, GAP, MAX_GAP, JUMP, PULL_S, LOSS_LIMIT = 1, 2, 5, 3.0, 15.0, 1.5, 5.0, 500.0      # LOSS_LIMIT in cents
+LOT, CAP, MARKETS, PER_GAME, GAP, MAX_GAP, JUMP, PULL_S, LOSS_LIMIT = 1, 2, 8, 2, 1.0, 15.0, 1.5, 5.0, 500.0      # LOSS_LIMIT in cents
 STOP_C, STOP_HOLD_S, STOP_REST_S = 8.0, 1.5, 300.0      # out at the market when the middle price has been 8c against what we paid for 1.5 seconds; then no trades there for 5 minutes
-TAG, EXPIRE_S, GAP_S, UNKNOWN_S, WRITES, RESCAN_S, SHARD = "sm-", 60, 0.3, 8.0, 10.0, 300, 0
+TAG, EXPIRE_S, GAP_S, UNKNOWN_S, WRITES, RESCAN_S, SHARD = "sm-", 60, 0.1, 8.0, 10.0, 180, 0
 SKIP = ("CS2", "LOL", "VALORANT", "DOTA", "ESPORT", "EBASKET", "EFOOTBALL", "ESOCCER", "EFC", "COD", "ROCKET", "OVERWATCH", "RAINBOW", "R6", "CRICKET", "IPL", "T20", "ODI", "DART")
 HERE = os.path.dirname(os.path.abspath(__file__)); STOP = os.path.join(HERE, "STOP_TRADING"); FILLS, RUNS = (os.path.join(HERE, "data", "sports_live_" + x) for x in ("fills.csv", "runs.csv"))
 OVER = ("market_closed", "market closed", "market_inactive", "market inactive", "paused", "not active", "market_not_active", "already closed", "market_settled")
@@ -40,7 +40,8 @@ class M:
         """(buy Yes at, sell Yes at), None where we should have nothing waiting"""
         if self.off or self.out or not self.book.ready or b is None or a is None or a <= b: return None, None
         gap, mid, h = a - b, (a + b) / 2, self.pos; ok = now >= self.until and GAP - 1e-9 <= gap <= MAX_GAP and 5 <= mid <= 95
-        B = b + 1 if ok and h <= CAP - LOT + .005 else None; A = a - 1 if ok and h >= -CAP + LOT - .005 else None
+        i = 1 if gap >= 3 - 1e-9 else 0      # room to be first in line, otherwise join the best price
+        B = b + i if ok and h <= CAP - LOT + .005 else None; A = a - i if ok and h >= -CAP + LOT - .005 else None
         if h >= LOT - .005: A = a - 1 if gap >= 2 else a              # holding Yes: always offer it
         if h <= -LOT + .005: B = b + 1 if gap >= 2 else b             # holding No: always bid for it back
         for y, p in ((True, B), (False, A)):                          # already at least as good as everyone else: stay, don't outbid ourselves
@@ -110,11 +111,11 @@ class Live:
         self.want(k, True, B, now); self.want(k, False, A, now)
     def want(self, k, y, at, now):
         o = k.O[y]; room = round(CAP - (k.pos if y else -k.pos), 2); px = None if at is None else at if y else 100 - at
-        if o and not o.leaving and (px is None or ((o.px != px or o.n - o.got() > room + .005 or now - o.born > EXPIRE_S - 10) and (o.px > px or self.have(4)))):
-            o.leaving = True; self.tokens -= 1
+        if o and not o.leaving and (px is None or ((o.px != px or o.n - o.got() > room + .005 or now - o.born > EXPIRE_S - 10) and (o.px > px or self.have(1.2)))):
+            o.leaving = True; self.tokens -= .2
             if o.state == "resting": self.go(self.kill(k, o))
         n = math.floor(min(LOT, room) + 1e-9)
-        if o is None and px is not None and n >= 1 and now >= k.next_at[y] and self.have(4):
+        if o is None and px is not None and n >= 1 and now >= k.next_at[y] and self.have(1):
             o = Order(y, px, n, now); o.cid = TAG + uuid.uuid4().hex; k.O[y] = o; k.next_at[y] = now + GAP_S; self.tokens -= 1; self.go(self.place(k, o))
     async def place(self, k, o):
         b = {"ticker": k.t, "client_order_id": o.cid, "side": "bid" if o.yes else "ask", "count": f"{o.n:.2f}", "price": f"{o.at / 100:.4f}", "time_in_force": "good_till_canceled", "expiration_time": int(time.time()) + EXPIRE_S,
@@ -184,22 +185,33 @@ class Live:
     def find(self):
         r = self.net.r; now = time.time()
         if self.fees is None: self.fees = {s["ticker"] for s in r._get("/series", {"category": "Sports"})["series"] if s.get("fee_type") == "quadratic" and not any(x in s["ticker"] for x in SKIP)}
-        C, c = [], None
+        C, c, live, when = [], None, set(), time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 5 * 3600))
+        while True:                                                     # games going on right now, by Kalshi's own list
+            d = r._get("/milestones", {"limit": 500, "category": "Sports", "minimum_start_date": when, **({"cursor": c} if c else {})})
+            for m in d["milestones"]:
+                if (m.get("details") or {}).get("status") in ("live", "in_progress", "inprogress") and "esport" not in m["type"] and iso(m["start_date"]) <= now: live |= {e.split("-")[1] for e in m["related_event_tickers"] if "-" in e}
+            c = d.get("cursor")
+            if not c: break
         while True:
             d = r._get("/markets", {"status": "open", "limit": 1000, "mve_filter": "exclude", **({"cursor": c} if c else {})})
             for m in d["markets"]:
                 b, a = cents(m.get("yes_bid_dollars") or 0), cents(m.get("yes_ask_dollars") or 1); v = float(m.get("volume_24h_fp") or 0); e = m.get("expected_expiration_time")
-                if m["ticker"].split("-")[0] in self.fees and m.get("exchange_index") == SHARD and m.get("price_level_structure") == "linear_cent" and v >= 1000 and GAP <= a - b + .01 <= MAX_GAP and 15 <= (a + b) / 2 <= 85 and e and 600 < iso(e) - now < 9 * 3600:
-                    C.append((v, m["ticker"], f"{m.get('title', '')} {m.get('yes_sub_title') or ''}"[:90], iso(m["close_time"])))
+                if m["ticker"].split("-")[0] in self.fees and m.get("exchange_index") == SHARD and m.get("price_level_structure") == "linear_cent" and v >= 300 and GAP <= a - b + .01 <= MAX_GAP and 15 <= (a + b) / 2 <= 85 and m["ticker"].split("-")[1] in live:
+                    C.append((v, m["ticker"], f"{m.get('title', '')} {m.get('yes_sub_title') or ''}"[:90], iso(m["close_time"]), a - b, min(float(m.get("yes_bid_size_fp") or 0), float(m.get("yes_ask_size_fp") or 0))))
             c = d.get("cursor")
-            if not c: return sorted(C, reverse=True)
+            if not c: break
+        R = []
+        for v, t, title, close, gap, line in sorted(C, reverse=True)[:45]:      # busiest first: trades in the last 3 minutes, counted less where a long line waits ahead of us
+            n = len(r._get("/markets/trades", {"ticker": t, "limit": 200, "min_ts": int(now - 180)})["trades"]); time.sleep(.03)
+            if n: R.append((round(n * (1 if gap >= 2.99 else min(1, 100 / max(line, 1))), 2), t, title, close))
+        R.sort(reverse=True); log(f"LIVE {len(live)} games on, {len(C)} markets fit, {len(R)} traded in the last 3 minutes, best {[x[0] for x in R[:MARKETS]]}"); return R
     def pick(self, C):
         game = lambda t: t.split("-")[1] if "-" in t else t
-        keep = [t for t, k in self.K.items() if abs(k.pos) >= .005 and k.result is None and not k.off]; G = {game(t) for t in keep}; new = []
+        keep = [t for t, k in self.K.items() if abs(k.pos) >= .005 and k.result is None and not k.off]; G = collections.Counter(game(t) for t in keep); new = []
         for v, t, title, close in C:
             if len(keep) + len(new) >= MARKETS: break
-            if game(t) in G or (t in self.K and self.K[t].off): continue
-            G.add(game(t)); new.append(t)
+            if t in keep or G[game(t)] >= PER_GAME or (t in self.K and self.K[t].off): continue
+            G[game(t)] += 1; new.append(t)
             if t not in self.K: self.K[t] = M(t, title, close)
         return keep + new
 
