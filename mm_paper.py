@@ -4,6 +4,7 @@ Each window, as the user laid it out:
   1. first 15 seconds: new market and price to beat, holding set to 0, prices warm up, no quotes
   2. fair value at every BTC tick (Coinbase, lined up with BRTI, and BRTI itself)
   3. one post-only bid on Yes and one on No, HALF_SPREAD under fair, together 98c or less
+     and never a price that would make a pair with what we hold cost more than PAIR_MAX
   4. every fill moves both bids; MAX_INVENTORY stops a side; a JUMP_PAUSE move in 1 second pulls both for PAUSE_S
   5. CUTOFF seconds left: pull both, sell leftovers priced 20-80c, let the rest settle
 Paper fills are made as hard as real ones:
@@ -12,7 +13,7 @@ lands; a new order waits until the old one on its side is gone. A quote that wou
 
   python3 mm_paper.py [--windows N]     |     python3 mm_paper.py --report
 """
-import asyncio, csv, os, sys, time
+import asyncio, csv, math, os, sys, time
 from collections import deque
 from mm_feed import Feed, log
 from mm_coinbase import Coinbase
@@ -20,6 +21,7 @@ from mm_math import calc_realized_vol, calc_fair_yes_cents, generate_quotes
 
 SIZE, MAX_INVENTORY, HALF_SPREAD, JUMP_PAUSE, CUTOFF = 10, 30, 2.0, 40.0, 90.0
 WARMUP, PAUSE_S, FLIP = 15.0, 2.0, (20.0, 80.0)
+PAIR_MAX = 98.0       # Yes + No, in cents
 LAT = 0.05            # seconds for an order or a cancel to take effect
 VOL_S = 300           # volatility comes from the last 5 minutes of one-second prices
 HERE = os.path.dirname(os.path.abspath(__file__)); DATA = os.path.join(HERE, "data"); FILLS, WINS = os.path.join(DATA, "mm_paper_fills.csv"), os.path.join(DATA, "mm_paper_windows.csv")
@@ -38,14 +40,18 @@ class Order:
     def at(self): return float(self.px if self.yes else 100 - self.px)      # its place in the Yes book
 
 class Maker:
-    def __init__(self, feed, cb=None): self.cb = cb; self.fee = 0.0; self.sold = 0.0; self.pause = 0.0; self.jumps = 0; self.flat = None; self.spot = None; self.f = feed; self.px = deque(maxlen=VOL_S + 1); self.fast = deque(); self.O = {True: None, False: None}; self.pos = 0; self.cash = 0.0; self.fills = []; self.last = {}; self.q = None; self.vol = 0.60; self.final = []; self.held = 0; self.ticks = 0; self.sec = None; self.top = 0; self.born = time.time()
+    def __init__(self, feed, cb=None): self.cb = cb; self.fee = 0.0; self.paid = 0.0; self.sold = 0.0; self.pause = 0.0; self.jumps = 0; self.flat = None; self.spot = None; self.f = feed; self.px = deque(maxlen=VOL_S + 1); self.fast = deque(); self.O = {True: None, False: None}; self.pos = 0; self.cash = 0.0; self.fills = []; self.last = {}; self.q = None; self.vol = 0.60; self.final = []; self.held = 0; self.ticks = 0; self.sec = None; self.top = 0; self.born = time.time()
     # ---- paper exchange
     def crosses(self, o):
         b, a = self.f.book.best(); return (a is not None and a[0] <= o.at) if o.yes else (b is not None and b[0] >= o.at)
     def fill(self, o, n, now, why):
         n = min(n, o.n); o.n -= n
         if n < 0.005: return
-        self.pos = round(self.pos + (n if o.yes else -n), 2); self.cash += -n * o.px if o.yes else n * (100 - o.px); self.top = max(self.top, abs(self.pos)); self.fills.append((now, o.yes, o.px, n)); b, a = self.f.book.best(); mid = (b[0] + a[0]) / 2 if b and a else None
+        h, d = self.pos, n if o.yes else -n; new = round(h + d, 2)                  # paid: average price of what we hold now, on its own side
+        if new == 0: self.paid = 0.0
+        elif h * d >= 0: self.paid = (abs(h) * self.paid + n * o.px) / (abs(h) + n)
+        elif h * new < 0: self.paid = float(o.px)
+        self.pos = new; self.cash += -n * o.px if o.yes else n * (100 - o.px); self.top = max(self.top, abs(self.pos)); self.fills.append((now, o.yes, o.px, n)); b, a = self.f.book.best(); mid = (b[0] + a[0]) / 2 if b and a else None
         save(FILLS, dict(time=time.strftime("%FT%TZ", time.gmtime(now)), market=self.f.ticker, side="yes" if o.yes else "no", price=o.px, n=round(n, 2), fair=self.q.fair_yes if self.q else "", kalshi_mid=mid, left=round(self.f.left), pos=round(self.pos, 2), why=why))
         log(f"PAPER bought {n:g} {'Yes' if o.yes else 'No'} at {o.px}c, holding {self.pos:+g} Yes")
     def advance(self, now):
@@ -69,6 +75,10 @@ class Maker:
             if self.crosses(o): self.fill(o, o.n, now, "through")
             else: o.ahead = min(o.ahead, (self.f.book.bids if y else self.f.book.asks).get(o.at, 0.0))
     # ---- quoting
+    def limit(self, y, px):
+        """a bid on the side that would pair off what we hold is held down so the pair costs PAIR_MAX at most"""
+        if px is None or self.pos == 0 or y == (self.pos > 0): return px
+        px = min(px, math.floor(PAIR_MAX - self.paid + 1e-9)); return px if px >= 1 else None
     def want(self, y, px, n, now):
         o = self.O[y]
         if o and o.dead_at is None and (px is None or o.px != px or o.n > n + 0.005): o.dead_at = now + LAT
@@ -87,7 +97,7 @@ class Maker:
             self.pause = now + PAUSE_S
         self.q = q = generate_quotes(x, f.strike, f.left, self.vol, round(self.pos), SIZE, MAX_INVENTORY, HALF_SPREAD, cutoff_seconds=CUTOFF, spot_1s_jump=jump, max_1s_jump=JUMP_PAUSE, final_minute_prints=self.final or None); self.ticks += 1
         if now < self.pause: self.want(True, None, 0, now); self.want(False, None, 0, now); return
-        self.want(True, q.yes_bid, q.yes_size, now); self.want(False, q.no_bid, q.no_size, now)
+        self.want(True, self.limit(True, q.yes_bid), q.yes_size, now); self.want(False, self.limit(False, q.no_bid), q.no_size, now)
     def warm(self, now):
         """Coinbase has lined up with BRTI; if it is down, BRTI carries on alone after the warm-up"""
         return self.cb.ready(now) or self.f.left < 900 - 2 * WARMUP and now - self.born > WARMUP
@@ -113,12 +123,12 @@ class Maker:
             self.sec = ms // 1000; self.px.append(p); self.vol = calc_realized_vol(self.px)
             if self.f.m and -1 < self.f.left <= 60 and len(self.final) < 60: self.final.append(p)
         self.advance(now); self.think(now)
-    def new_window(self): self.O = {True: None, False: None}; self.pos = 0; self.cash = 0.0; self.fills = []; self.final = []; self.q = None; self.held = self.ticks = self.top = self.jumps = 0; self.fee = self.sold = 0.0; self.flat = None
+    def new_window(self): self.O = {True: None, False: None}; self.pos = 0; self.cash = 0.0; self.fills = []; self.final = []; self.q = None; self.held = self.ticks = self.top = self.jumps = 0; self.fee = self.sold = self.paid = 0.0; self.flat = None
     def line(self):
         f = self.f
         if not f.m: return "waiting for a window"
         b, a = f.book.best(); k = f"Kalshi {b[0]:g}/{a[0]:g}" if b and a else "Kalshi --"; w = " ".join(f"{'Yes' if y else 'No'} {o.px}c x{o.n:g}" for y, o in self.O.items() if o) or "nothing"
-        return f"{f.left:4.0f}s left | {k} | our fair {self.q.fair_yes if self.q else '--'} | BTC {f.btc or 0:,.2f} ({(f.btc or 0) - f.strike:+.2f}) with Coinbase {(self.spot or f.btc or 0) - f.strike:+.2f} vol {100 * self.vol:.0f}% | waiting {w} | holding {self.pos:+g} Yes, fills {len(self.fills)}, held back {self.held} | {f.delay or 0:.0f} ms behind"
+        return f"{f.left:4.0f}s left | {k} | our fair {self.q.fair_yes if self.q else '--'} | BTC {f.btc or 0:,.2f} ({(f.btc or 0) - f.strike:+.2f}) with Coinbase {(self.spot or f.btc or 0) - f.strike:+.2f} vol {100 * self.vol:.0f}% | waiting {w} | holding {self.pos:+g} Yes{f' paid {self.paid:.1f}c' if self.pos else ''}, fills {len(self.fills)}, held back {self.held} | {f.delay or 0:.0f} ms behind"
 
 async def settle(rest, t, pos, cash, fills, held, top, fee, sold, jumps):
     """reads which side won from Kalshi, then books the window"""
