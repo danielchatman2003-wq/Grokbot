@@ -36,7 +36,7 @@ class Maker:
     def fill(self, o, n, now, why):
         n = min(n, o.n); o.n -= n
         if n < 0.005: return
-        self.pos += n if o.yes else -n; self.cash += -n * o.px if o.yes else n * (100 - o.px); self.top = max(self.top, abs(self.pos)); self.fills.append((now, o.yes, o.px, n)); b, a = self.f.book.best(); mid = (b[0] + a[0]) / 2 if b and a else None
+        self.pos = round(self.pos + (n if o.yes else -n), 2); self.cash += -n * o.px if o.yes else n * (100 - o.px); self.top = max(self.top, abs(self.pos)); self.fills.append((now, o.yes, o.px, n)); b, a = self.f.book.best(); mid = (b[0] + a[0]) / 2 if b and a else None
         save(FILLS, dict(time=time.strftime("%FT%TZ", time.gmtime(now)), market=self.f.ticker, side="yes" if o.yes else "no", price=o.px, n=round(n, 2), fair=self.q.fair_yes if self.q else "", kalshi_mid=mid, left=round(self.f.left), pos=round(self.pos, 2), why=why))
         log(f"PAPER bought {n:g} {'Yes' if o.yes else 'No'} at {o.px}c, holding {self.pos:+g} Yes")
     def advance(self, now):

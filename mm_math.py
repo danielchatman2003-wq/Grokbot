@@ -1,4 +1,5 @@
-"""The market maker's math, as given by the user on 2027-01-01. Don't change it without asking them."""
+"""The market maker's math, as given by the user on 2027-01-01. Don't change it without asking them.
+One change since, which they approved: the clock in the fair value counts the 60-second settlement average."""
 import math
 from collections import deque
 from dataclasses import dataclass
@@ -54,7 +55,9 @@ def calc_fair_yes_cents(
 
     # Standard binary diffusion (> 60s remaining)
     if seconds_left > 60 or not final_minute_prints:
-        t = seconds_left / SECONDS_PER_YEAR
+        # The market settles on the average of the last 60 seconds, which moves as much as a price
+        # 40 seconds earlier would (changed 2027-01-01, the user's go-ahead: "Fix the clock")
+        t = (seconds_left - 40.0 if seconds_left > 60 else seconds_left / 3.0) / SECONDS_PER_YEAR
         denom = annual_vol * math.sqrt(t)
         if denom == 0:
             return 100.0 if spot >= strike else 0.0
