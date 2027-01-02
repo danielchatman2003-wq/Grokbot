@@ -3,6 +3,7 @@
 Same idea: never predict the game, rest a buy 1c above the best bid and a sell 1c below the best ask in sports markets with no maker fee and a wide
 gap, move them when the book changes, and take no new trades for PULL_S seconds after a jump (the offer to get out of what we hold stays up). Our own orders are left out when it reads the book.
 Limits: LOT contract per order, CAP held per market, MARKETS markets, one per game. Every order is post-only and dies by itself after a minute.
+A holding that goes STOP_C against us is closed at the best price there is.
 Ends, cancels everything and sells what it holds when: time is up, told to stop, or the run is down LOSS_LIMIT.
 On a rejected order, unknown fill, count that doesn't match Kalshi's, or any error it also arms STOP_TRADING. Nothing restarts it.
 
@@ -15,6 +16,7 @@ from sports_maker import cents, iso, Market as Book
 from kalshi_client import KalshiREST, WS_URL
 
 LOT, CAP, MARKETS, GAP, MAX_GAP, JUMP, PULL_S, LOSS_LIMIT = 1, 2, 5, 3.0, 15.0, 1.5, 5.0, 500.0      # LOSS_LIMIT in cents
+STOP_C, STOP_HOLD_S, STOP_REST_S = 20.0, 1.5, 300.0      # out at the market when the middle price has been 20c against what we paid for 1.5 seconds; then no trades there for 5 minutes
 TAG, EXPIRE_S, GAP_S, UNKNOWN_S, WRITES, RESCAN_S, SHARD = "sm-", 60, 0.3, 8.0, 10.0, 300, 0
 SKIP = ("CS2", "LOL", "VALORANT", "DOTA", "ESPORT", "EBASKET", "EFOOTBALL", "ESOCCER", "EFC", "COD", "ROCKET", "OVERWATCH", "RAINBOW", "R6", "CRICKET", "IPL", "T20", "ODI", "DART")
 HERE = os.path.dirname(os.path.abspath(__file__)); STOP = os.path.join(HERE, "STOP_TRADING"); FILLS, RUNS = (os.path.join(HERE, "data", "sports_live_" + x) for x in ("fills.csv", "runs.csv"))
@@ -24,7 +26,7 @@ OVER = ("market_closed", "market closed", "market_inactive", "market inactive", 
 class M:
     def __init__(self, t, title, close):
         self.t, self.title, self.close = t, title, close; self.book = Book(t, title); self.O = {True: None, False: None}; self.ghost = []; self.pos = 0.0; self.cash = 0.0; self.fee = 0.0; self.n = 0.0
-        self.mids = collections.deque(); self.until = 0.0; self.next_at = {True: 0.0, False: 0.0}; self.changed = 0.0; self.off = False; self.result = None; self.last = (None, None); self.strange = {}
+        self.mids = collections.deque(); self.until = 0.0; self.next_at = {True: 0.0, False: 0.0}; self.changed = 0.0; self.off = False; self.result = None; self.last = (None, None); self.strange = {}; self.avg = 0.0; self.bad = None; self.out = False
 
     def best(self, now):
         """best bid and ask from everyone but us"""
@@ -36,7 +38,7 @@ class M:
 
     def want(self, b, a, now):
         """(buy Yes at, sell Yes at), None where we should have nothing waiting"""
-        if self.off or not self.book.ready or b is None or a is None or a <= b: return None, None
+        if self.off or self.out or not self.book.ready or b is None or a is None or a <= b: return None, None
         gap, mid, h = a - b, (a + b) / 2, self.pos; ok = now >= self.until and GAP - 1e-9 <= gap <= MAX_GAP and 5 <= mid <= 95
         B = b + 1 if ok and h <= CAP - LOT + .005 else None; A = a - 1 if ok and h >= -CAP + LOT - .005 else None
         if h >= LOT - .005: A = a - 1 if gap >= 2 else a              # holding Yes: always offer it
@@ -75,7 +77,8 @@ class Live:
 
     # ---- fills
     def book_fill(self, k, yes, at, n, how):
-        k.pos = round(k.pos + (n if yes else -n), 2); k.cash += -n * at if yes else n * at; k.n += n; k.changed = time.time()
+        h, d = k.pos, n if yes else -n; new = round(h + d, 2); k.avg = 0.0 if new == 0 else (abs(h) * k.avg + n * at) / (abs(h) + n) if h * d >= 0 else at if h * new < 0 else k.avg
+        k.pos = new; k.cash += -n * at if yes else n * at; k.n += n; k.changed = time.time()
         P.save(FILLS, dict(time=time.strftime("%FT%TZ", time.gmtime()), market=k.t, title=k.title, side="buy" if yes else "sell", yes_price=at, n=n, how=how, bid=k.last[0], ask=k.last[1], holding=k.pos, run_c=round(self.total(), 1)))
         log(f"LIVE FILL {'bought' if yes else 'sold'} {n:g} Yes at {at:g}c ({how}), holding {k.pos:+g}, run {self.total():+.0f}c | {k.title[:60]}")
         if abs(k.pos) > CAP + .005: self.halt(f"holding {k.pos:+g} in {k.t}, over the cap of {CAP}")
@@ -100,7 +103,9 @@ class Live:
             k.last = (b, a); mid = (a + b) / 2
             while k.mids and now - k.mids[0][0] > 10: k.mids.popleft()
             if any(abs(mid - x) >= JUMP for _, x in k.mids): k.until = now + PULL_S; k.mids.clear()
-            k.mids.append((now, mid))
+            k.mids.append((now, mid)); against = (k.avg - mid) * (1 if k.pos > 0 else -1) if abs(k.pos) >= .005 else 0.0
+            k.bad = (k.bad or now) if against >= STOP_C and a - b <= MAX_GAP else None
+            if k.bad and now - k.bad >= STOP_HOLD_S and self.quoting and not self.dead and not k.out and not k.off: k.out = True; self.go(self.stop_out(k, against))
         B, A = k.want(b, a, now) if self.quoting and not self.dead else (None, None)
         self.want(k, True, B, now); self.want(k, False, A, now)
     def want(self, k, y, at, now):
@@ -142,6 +147,7 @@ class Live:
         self.settle_order(k, o)
     async def pull(self):
         t0 = time.time(); self.quoting = False
+        while any(k.out for k in self.K.values()) and not self.dead and time.time() - t0 < 25: await asyncio.sleep(.02)      # let a stop finish
         while any(o for k in self.K.values() for o in k.O.values()):
             for k in self.K.values():
                 for o in list(k.O.values()):
@@ -149,7 +155,13 @@ class Live:
             if time.time() - t0 > UNKNOWN_S + 3: return False
             await asyncio.sleep(.02)
         return True
-    async def sell_out(self, k, until):
+    async def stop_out(self, k, against):
+        log(f"LIVE STOP: {against:.0f}c against us, closing {k.pos:+g} | {k.title[:60]}"); t0 = time.time()
+        while any(k.O.values()):
+            if time.time() - t0 > UNKNOWN_S + 3: raise Halt("unknown fill state: an order would not cancel")
+            self.think(k, time.time()); await asyncio.sleep(.02)
+        await self.sell_out(k, time.time() + 15, "stop loss"); k.until = time.time() + STOP_REST_S; k.bad = None; k.out = False
+    async def sell_out(self, k, until, how="sold on stopping"):
         """close what we hold at the best price there is, reduce-only"""
         while abs(k.pos) >= .005 and time.time() < until:
             m = (await self.call(self.net.get, f"/markets/{k.t}"))["market"]
@@ -160,7 +172,7 @@ class Live:
             except Exception as e: raise Halt(f"no answer to a closing order ({type(e).__name__})")
             if st >= 300 and st != 429: raise Halt(f"closing order rejected: {st} {json.dumps(d)[:160]}")
             n = float(d.get("fill_count") or 0) if st < 300 else 0
-            if n >= .005: k.fee += 100 * n * float(d.get("average_fee_paid") or 0); self.book_fill(k, s < 0, 100 * float(d["average_fill_price"]), n, "sold on stopping")
+            if n >= .005: k.fee += 100 * n * float(d.get("average_fee_paid") or 0); self.book_fill(k, s < 0, 100 * float(d["average_fill_price"]), n, how)
             await asyncio.sleep(.5)
 
     # ---- which markets
@@ -248,7 +260,7 @@ async def run(hours, net=None):
                 C = scan.result()
             await S.results(); T = S.pick(C); C = None
             if not T: log("LIVE no market fits right now"); await asyncio.sleep(30); scan = asyncio.create_task(asyncio.to_thread(S.choose)); continue
-            for k in S.K.values(): k.book.reset(); k.mids.clear(); k.until = 0.0
+            for k in S.K.values(): k.book.reset(); k.mids.clear(); k.bad = None
             S.seq = {}; again = time.time() + RESCAN_S; scan = None; log("LIVE quoting: " + " | ".join(S.K[t].title[:45] for t in T))
             try:
                 async with websockets.connect(WS_URL, additional_headers=net.r.ws_headers(), ping_interval=10, ping_timeout=10, max_queue=None, compression=None) as ws:
