@@ -8,7 +8,7 @@ Two Kalshi websockets, signed with the key in ~/.kalshi, both without compressio
   2. the market itself
      orderbook_delta, trade  every change to the order book and every trade
      fill, user_orders       our own fills and orders
-The only thing asked for outside the websocket is the next window's name and price to beat, once per window.
+Asked for outside the websocket: the next window's name and price to beat, and what we already hold and have waiting, once per window and after a reconnect.
 
   python3 mm_feed.py [--seconds N]     prints one line a second
 """
@@ -40,7 +40,7 @@ class Book:
 class Feed:
     def __init__(self):
         self.rest = KalshiREST(); self.m = None; self.book = Book(); self.btc = None; self.btc_at = 0.0; self.avg60 = None
-        self.trades = collections.deque(maxlen=500); self.fills = []; self.orders = {}; self.seq = {}; self.n = 0; self.at = 0.0; self.delay = None; self.up = False; self.subs = set(); self.btc_ms = None; self.btc_late = collections.deque(maxlen=300); self.on_btc = None      # on_btc(price) is called the moment a new price lands
+        self.trades = collections.deque(maxlen=500); self.fills = []; self.orders = {}; self.seq = {}; self.n = 0; self.at = 0.0; self.delay = None; self.up = False; self.subs = set(); self.btc_ms = None; self.btc_late = collections.deque(maxlen=300); self.pos = 0.0; self.mine = False; self.filled = False; self.on_btc = None      # on_btc(price) is called the moment a new price lands
     @property
     def ticker(self): return self.m["ticker"] if self.m else None
     @property
@@ -49,8 +49,28 @@ class Feed:
     def left(self): return iso(self.m["close_time"]) - time.time() if self.m else None
     def good(self):
         """everything here is live and fresh enough to trade on"""
-        now = time.time(); b, a = self.book.best(); return bool(self.up and self.m and self.left > 0 and self.book.ready and b and a and b[0] < a[0] and now - self.btc_at < 3 and now - self.at < 3)
+        now = time.time(); b, a = self.book.best(); return bool(self.up and self.mine and self.m and self.left > 0 and self.book.ready and b and a and b[0] < a[0] and now - self.btc_at < 3 and now - self.at < 3)
 
+    def waiting(self): return [o for o in self.orders.values() if o.get("ticker") == self.ticker and o.get("status") == "resting" and float(o["remaining_count_fp"]) > 0.005]
+    def most(self):
+        """the most Yes we could end up holding if every waiting buy filled, and the lowest (No is minus) if every waiting sell filled.
+        Counts everything on the account in this market, orders placed by hand or by another bot too"""
+        w = self.waiting(); return self.pos + sum(float(o["remaining_count_fp"]) for o in w if o["book_side"] == "bid"), self.pos - sum(float(o["remaining_count_fp"]) for o in w if o["book_side"] == "ask")
+    def order(self, m):
+        old = self.orders.get(m["order_id"])
+        if old is None or int(m.get("last_updated_ts_ms") or 0) >= int(old.get("last_updated_ts_ms") or 0): self.orders[m["order_id"]] = m
+    async def read_mine(self, t):
+        """what we hold and have waiting in market t; anything the websocket said meanwhile is newer and wins"""
+        for _ in range(5):
+            try:
+                o = (await asyncio.to_thread(self.rest._get, "/portfolio/orders", {"ticker": t, "status": "resting", "limit": 200}))["orders"]; p = await asyncio.to_thread(self.rest.position, t)
+                if t != self.ticker: return
+                for x in o:
+                    if x["order_id"] not in self.orders: self.orders[x["order_id"]] = x
+                if not self.filled: self.pos = p
+                self.mine = True; return
+            except Exception as e: log(f"our position not read ({type(e).__name__}), trying again"); await asyncio.sleep(0.5)
+        raise RuntimeError("our position could not be read")
     def count(self, d):
         """market connection only: every message on a subscription is numbered, the answer to adding a window too. A hole means our book is wrong"""
         if d.get("seq") and "sid" in d:
@@ -75,8 +95,11 @@ class Feed:
             a = m.get("avg_60s_data") or {}; self.avg60 = (float(a["value"]), int(a["window_size"])) if a.get("value") else None
             v = m.get("data"); v = json.loads(v) if isinstance(v, str) else v
             if v and v.get("value") and now - self.btc_at > 0.5: self.btc, self.btc_at = float(v["value"]), now      # only if the fast channel has gone quiet
-        elif t == "fill": self.fills.append(m); log(f"OUR FILL {m}")
-        elif t == "user_order": self.orders[m.get("order_id")] = m
+        elif t == "fill":
+            self.fills.append(m)
+            if m["market_ticker"] == self.ticker: self.pos = float(m["post_position_fp"]); self.filled = True
+            log(f"OUR FILL {m['market_ticker']} {'bought' if m['book_side'] == 'bid' else 'sold'} {m['count_fp']} Yes at {cents(m['yes_price_dollars']):g}c, now holding {m['post_position_fp']}")
+        elif t == "user_order": self.order(m)
 
     async def next_window(self):
         """the open market that closes soonest; asked again until Kalshi shows its price to beat"""
@@ -102,25 +125,26 @@ class Feed:
         while True:
             try:
                 async with self.connect() as ws:
-                    self.seq, self.book, self.subs = {}, Book(), set(); on = None; finder = None
+                    self.seq, self.book, self.subs = {}, Book(), set(); on = None; finder = None; self.mine = False; reader = None; self.orders.clear()
                     await self.sub(ws, 2, channels=["fill", "user_orders"]); self.up = True; log("market connected")
                     while True:
                         if (not self.m or self.left <= 0) and finder is None: finder = asyncio.create_task(self.next_window())
                         if finder and finder.done(): self.m = finder.result(); finder = None; self.book = Book(); self.trades.clear(); log(f"WINDOW {self.ticker}, price to beat {self.strike:,.2f}, {self.left:.0f}s left")
-                        if self.m and on != self.ticker: on = self.ticker; k += 1; asked = time.time(); await self.sub(ws, 100 + k, channels=["orderbook_delta", "trade"], market_tickers=[on])
+                        if self.m and on != self.ticker: on = self.ticker; k += 1; asked = time.time(); self.pos, self.mine, self.filled = 0.0, False, False; reader = asyncio.create_task(self.read_mine(on)); await self.sub(ws, 100 + k, channels=["orderbook_delta", "trade"], market_tickers=[on])
                         if on and on == self.ticker and not self.book.ready and time.time() - asked > 3: raise Gap("no order book came")
+                        if reader and reader.done(): reader.result(); reader = None
                         try: raw = await asyncio.wait_for(ws.recv(), 0.25)
                         except asyncio.TimeoutError: continue
                         d = json.loads(raw); self.count(d); self.on(d)
             except (OSError, websockets.WebSocketException, asyncio.TimeoutError, Gap) as e: log(f"market feed dropped ({type(e).__name__}: {str(e)[:80]}), reconnecting")
-            finally: self.up = False; self.book = Book()
+            finally: self.up = self.mine = False; self.book = Book()
             await asyncio.sleep(0.5)
 
     def line(self):
         if not self.m: return "waiting for a window"
         b, a = self.book.best(); f = lambda x: f"{x[0]:g}c x {x[1]:,.0f}" if x else "none"; no = (round(100 - a[0], 2), a[1]) if a else None; no_a = (round(100 - b[0], 2), b[1]) if b else None
-        btc = f"BTC {self.btc:,.2f} ({self.btc - self.strike:+.2f})" if self.btc else "BTC --"; tr = [x for x in self.trades if time.time() - x[0] < 10]; y = sum(x[2] for x in tr if x[3] == "yes"); z = sum(x[2] for x in tr) - y
-        return f"{self.left:4.0f}s left | Yes {f(b)} / {f(a)} | No {f(no)} / {f(no_a)} | {btc} | last 10s bought: Yes {y:,.0f} No {z:,.0f} | {f'BTC {sorted(self.btc_late)[len(self.btc_late) // 2]:.0f} ms behind' if self.btc_late else ''} | {'GOOD' if self.good() else 'NOT READY'}"
+        btc = f"BTC {self.btc:,.2f} ({self.btc - self.strike:+.2f})" if self.btc else "BTC --"; avg = f"60s average {self.avg60[0]:,.2f} ({self.avg60[1]} of 60)" if self.avg60 else "60s average --"; hi, lo = self.most(); us = f"holding {self.pos:g}, {len(self.waiting())} waiting, could reach {lo:g} to {hi:g}" if self.mine else "our position not read yet"; tr = [x for x in self.trades if time.time() - x[0] < 10]; y = sum(x[2] for x in tr if x[3] == "yes"); z = sum(x[2] for x in tr) - y
+        return f"{self.left:4.0f}s left | Yes {f(b)} / {f(a)} | No {f(no)} / {f(no_a)} | {btc} | {avg} | {us} | last 10s bought: Yes {y:,.0f} No {z:,.0f} | {f'BTC {sorted(self.btc_late)[len(self.btc_late) // 2]:.0f} ms behind' if self.btc_late else ''} | {'GOOD' if self.good() else 'NOT READY'}"
 
 async def main():
     f = Feed(); t = asyncio.create_task(f.run()); end = time.time() + (float(sys.argv[sys.argv.index("--seconds") + 1]) if "--seconds" in sys.argv else 1e9)
