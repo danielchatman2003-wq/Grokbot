@@ -1,7 +1,7 @@
 """REAL MONEY. We hold a middle (1 Yes on the low total, 1 No on the high total). After kickoff, load 1 contract, once, on the side the game is going:
   scoring ahead of pace  -> Yes on the low line at 60-68c;   scoring behind pace, once 5 minutes are played -> No on the high line at 72-85c.
 Only when our fair value (points so far, time left, real finals) says that side is worth at least its price, and Kalshi's and ESPN's scores agree.
-If the load drops 15c, sell it once and stop loading. The original pair is never sold. Any surprise: stop and touch nothing.
+If the load drops 15c from its average price, sell all of it once and stop loading. The original pair is never sold. Any surprise: stop and touch nothing.
   python3 middle_load.py --live --until EPOCH"""
 import sys, os, json, time, uuid, pickle, requests, numpy as np
 from kalshi_client import KalshiREST
@@ -25,7 +25,7 @@ class Loader:
     def save(self): open(self.path + ".t", "w").write(json.dumps(self.s)); os.replace(self.path + ".t", self.path)
     def expect(self):
         L = self.s["load"]; x = {LOW: 1., HIGH: -1.}
-        if L and not self.s["done"]: x[LOW if L["side"] == "yes" else HIGH] += 1 if L["side"] == "yes" else -1
+        if L and not self.s["done"]: x[LOW if L["side"] == "yes" else HIGH] += L.get("n", 1) * (1 if L["side"] == "yes" else -1)
         return x
     def check(self):
         h = self.n.holding(); e = self.expect()
@@ -35,15 +35,15 @@ class Loader:
         for side, t in (("yes", LOW), ("no", HIGH)):
             m = self.n.get(f"/markets/{t}")["market"]; b, a = cents(m["yes_bid_dollars"]), cents(m["yes_ask_dollars"]); o[side] = (m["status"],) + ((b, a) if side == "yes" else (100 - a, 100 - b))
         return o
-    def trade(self, side, buy, limit):
+    def trade(self, side, buy, limit, n=1):
         t = LOW if side == "yes" else HIGH; up = (side == "yes") == buy; px = limit if side == "yes" else 100 - limit
-        b = {"ticker": t, "client_order_id": "mid-" + uuid.uuid4().hex, "side": "bid" if up else "ask", "count": "1.00", "price": f"{px / 100:.4f}", "time_in_force": "fill_or_kill", "self_trade_prevention_type": "taker_at_cross", "exchange_index": 0}
+        b = {"ticker": t, "client_order_id": "mid-" + uuid.uuid4().hex, "side": "bid" if up else "ask", "count": f"{n:.2f}", "price": f"{px / 100:.4f}", "time_in_force": "fill_or_kill", "self_trade_prevention_type": "taker_at_cross", "exchange_index": 0}
         try: st, d = self.n.send("POST", "/portfolio/events/orders", b)
         except requests.RequestException as e: raise Halt(f"no answer to an order ({type(e).__name__}): checking by hand needed")
         if st >= 300:
             if "fill_or_kill" in str(d).lower() or "insufficient_resting" in str(d).lower() or st == 429: return None
             raise Halt(f"order rejected: {st} {str(d)[:160]}")
-        if float(d.get("fill_count") or 0) < .995: return None
+        if float(d.get("fill_count") or 0) < n - .005: return None
         p = 100 * float(d["average_fill_price"]); return round(p if side == "yes" else 100 - p, 2)
     def step(self):
         now = self.clock(); d = self.n.get(f"/live_data/milestone/{MS}")["live_data"]["details"]; Q = self.quotes(); pts = int(d["home_points"]) + int(d["away_points"]); q = int(d["quarter"] or 1); left = left_of(q, d["clock"] or "15:00"); on = d["status"] not in ("scheduled", "closed", "complete", "completed")
@@ -54,8 +54,8 @@ class Loader:
             st, b, a = Q[L["side"]]
             self.bad = (self.bad or now) if st == "active" and b > 0 and a - b <= 6 and b <= L["paid"] - DROP + 1e-6 else None
             if self.bad and now - self.bad >= STOP_HOLD_S:
-                self.check(); p = self.trade(L["side"], False, max(b - 3, 1))
-                if p is not None: self.s["done"] = True; L["sold"] = p; self.save(); log(f"SOLD THE LOAD: 1 {L['side']} at {p:g}c, paid {L['paid']:g}c. The pair stays. No more loading. | {line}"); self.check()
+                self.check(); p = self.trade(L["side"], False, max(b - 3, 1), L.get("n", 1))
+                if p is not None: self.s["done"] = True; L["sold"] = p; self.save(); log(f"SOLD THE LOAD: {L.get('n', 1)} {L['side']} at {p:g}c, paid {L['paid']:g}c. The pair stays. No more loading. | {line}"); self.check()
         elif not L and on and not d.get("is_under_review") and not d.get("pending_try"):
             pace = CENTRE * (1 - left); side = "yes" if pts > pace else "no" if left <= 55 / 60 and pts < pace else None; ok = False
             if side: st, b, a = Q[side]; ok = st == "active" and ZONE[side][0] <= a <= ZONE[side][1] and a - b <= 4 and a <= F[side] <= a + 15      # further off than 15c: our number is more likely wrong than the market
