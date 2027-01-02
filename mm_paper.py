@@ -1,6 +1,12 @@
 """Market maker on paper: the live Kalshi feed (mm_feed.py) + the user's math (mm_math.py). No order is ever sent.
 
-A quote is worked out at every new BTC price (5 a second) and after every fill. Paper fills are made as hard as real ones:
+Each window, as the user laid it out:
+  1. first 15 seconds: new market and price to beat, holding set to 0, prices warm up, no quotes
+  2. fair value at every BTC tick (Coinbase, lined up with BRTI, and BRTI itself)
+  3. one post-only bid on Yes and one on No, HALF_SPREAD under fair, together 98c or less
+  4. every fill moves both bids; MAX_INVENTORY stops a side; a JUMP_PAUSE move in 1 second pulls both for PAUSE_S
+  5. CUTOFF seconds left: pull both, sell leftovers priced 20-80c, let the rest settle
+Paper fills are made as hard as real ones:
 an order reaches Kalshi LAT seconds late and waits behind everyone already at its price; a canceled order can still fill until the cancel
 lands; a new order waits until the old one on its side is gone. A quote that would trade at once is held back, because we only make.
 
@@ -9,8 +15,11 @@ lands; a new order waits until the old one on its side is gone. A quote that wou
 import asyncio, csv, os, sys, time
 from collections import deque
 from mm_feed import Feed, log
+from mm_coinbase import Coinbase
 from mm_math import calc_realized_vol, calc_fair_yes_cents, generate_quotes
 
+SIZE, MAX_INVENTORY, HALF_SPREAD, JUMP_PAUSE, CUTOFF = 10, 30, 2.0, 40.0, 90.0
+WARMUP, PAUSE_S, FLIP = 15.0, 2.0, (20.0, 80.0)
 LAT = 0.05            # seconds for an order or a cancel to take effect
 VOL_S = 300           # volatility comes from the last 5 minutes of one-second prices
 HERE = os.path.dirname(os.path.abspath(__file__)); DATA = os.path.join(HERE, "data"); FILLS, WINS = os.path.join(DATA, "mm_paper_fills.csv"), os.path.join(DATA, "mm_paper_windows.csv")
@@ -29,7 +38,7 @@ class Order:
     def at(self): return float(self.px if self.yes else 100 - self.px)      # its place in the Yes book
 
 class Maker:
-    def __init__(self, feed): self.f = feed; self.px = deque(maxlen=VOL_S + 1); self.fast = deque(maxlen=12); self.O = {True: None, False: None}; self.pos = 0; self.cash = 0.0; self.fills = []; self.last = {}; self.q = None; self.vol = 0.60; self.final = []; self.held = 0; self.ticks = 0; self.sec = None; self.top = 0
+    def __init__(self, feed, cb=None): self.cb = cb; self.fee = 0.0; self.sold = 0.0; self.pause = 0.0; self.jumps = 0; self.flat = None; self.spot = None; self.f = feed; self.px = deque(maxlen=VOL_S + 1); self.fast = deque(); self.O = {True: None, False: None}; self.pos = 0; self.cash = 0.0; self.fills = []; self.last = {}; self.q = None; self.vol = 0.60; self.final = []; self.held = 0; self.ticks = 0; self.sec = None; self.top = 0; self.born = time.time()
     # ---- paper exchange
     def crosses(self, o):
         b, a = self.f.book.best(); return (a is not None and a[0] <= o.at) if o.yes else (b is not None and b[0] >= o.at)
@@ -69,24 +78,49 @@ class Maker:
             else: self.O[y] = new
     def think(self, now):
         f = self.f
-        if not f.good(): self.q = None; self.want(True, None, 0, now); self.want(False, None, 0, now); return
-        old = [p for t, p in self.fast if t <= f.btc_ms - 950]; jump = f.btc - old[-1] if old else 0.0
-        self.q = q = generate_quotes(f.btc, f.strike, f.left, self.vol, round(self.pos), spot_1s_jump=jump, final_minute_prints=self.final or None); self.ticks += 1
+        if not f.good() or f.left > 900 - WARMUP or (self.cb and not self.warm(now)): self.q = None; self.want(True, None, 0, now); self.want(False, None, 0, now); return
+        x = (self.cb.price(now) if self.cb else None) or f.btc; self.spot = x; self.fast.append((now, x))
+        while len(self.fast) > 1 and self.fast[1][0] <= now - 1: self.fast.popleft()                # the first one left is the price 1 second ago
+        jump = x - self.fast[0][1]
+        if abs(jump) >= JUMP_PAUSE:
+            if now >= self.pause: self.jumps += 1
+            self.pause = now + PAUSE_S
+        self.q = q = generate_quotes(x, f.strike, f.left, self.vol, round(self.pos), SIZE, MAX_INVENTORY, HALF_SPREAD, cutoff_seconds=CUTOFF, spot_1s_jump=jump, max_1s_jump=JUMP_PAUSE, final_minute_prints=self.final or None); self.ticks += 1
+        if now < self.pause: self.want(True, None, 0, now); self.want(False, None, 0, now); return
         self.want(True, q.yes_bid, q.yes_size, now); self.want(False, q.no_bid, q.no_size, now)
+    def warm(self, now):
+        """Coinbase has lined up with BRTI; if it is down, BRTI carries on alone after the warm-up"""
+        return self.cb.ready(now) or self.f.left < 900 - 2 * WARMUP and now - self.born > WARMUP
+    def cutoff(self, now):
+        """90 seconds left and both orders gone: sell what is still a coin flip into Kalshi's book as a taker, once"""
+        f = self.f
+        if self.flat == "done" or not f.m or not 0 < f.left <= CUTOFF or not f.good() or any(self.O.values()): return
+        if self.flat is None: self.flat = now + LAT; return
+        if now < self.flat: return
+        self.flat = "done"; b, a = f.book.best(); mid = (b[0] + a[0]) / 2
+        if abs(self.pos) < 0.005: return
+        if not FLIP[0] <= mid <= FLIP[1]: log(f"PAPER cutoff: keeping {self.pos:+g} Yes to settle, Kalshi {mid:g}c"); return
+        n = left = abs(self.pos); got = 0.0
+        for px, size in (sorted(f.book.bids.items(), reverse=True) if self.pos > 0 else sorted(f.book.asks.items())):
+            k = min(left, size); left -= k; got += k * px; self.fee += 7 * px / 100 * (1 - px / 100) * k
+            if left < 0.005: break
+        d = 1 if self.pos > 0 else -1; self.cash += d * got; self.sold += n - left; log(f"PAPER cutoff: sold {n - left:g} {'Yes' if d > 0 else 'No'} near {got / (n - left) if d > 0 else 100 - got / (n - left):.1f}c, coin flip"); self.pos = round(d * left, 2)
+    def on_coinbase(self): now = time.time(); self.advance(now); self.think(now)
     def on_price(self, p):
-        now, ms = time.time(), self.f.btc_ms; self.fast.append((ms, p))
+        now, ms = time.time(), self.f.btc_ms
+        if self.cb: self.cb.brti(p, now)
         if ms // 1000 != self.sec:                                     # one price a second for volatility and the last minute's average
             self.sec = ms // 1000; self.px.append(p); self.vol = calc_realized_vol(self.px)
             if self.f.m and -1 < self.f.left <= 60 and len(self.final) < 60: self.final.append(p)
         self.advance(now); self.think(now)
-    def new_window(self): self.O = {True: None, False: None}; self.pos = 0; self.cash = 0.0; self.fills = []; self.final = []; self.q = None; self.held = self.ticks = self.top = 0
+    def new_window(self): self.O = {True: None, False: None}; self.pos = 0; self.cash = 0.0; self.fills = []; self.final = []; self.q = None; self.held = self.ticks = self.top = self.jumps = 0; self.fee = self.sold = 0.0; self.flat = None
     def line(self):
         f = self.f
         if not f.m: return "waiting for a window"
         b, a = f.book.best(); k = f"Kalshi {b[0]:g}/{a[0]:g}" if b and a else "Kalshi --"; w = " ".join(f"{'Yes' if y else 'No'} {o.px}c x{o.n:g}" for y, o in self.O.items() if o) or "nothing"
-        return f"{f.left:4.0f}s left | {k} | our fair {self.q.fair_yes if self.q else '--'} | BTC {f.btc or 0:,.2f} ({(f.btc or 0) - f.strike:+.2f}) vol {100 * self.vol:.0f}% | waiting {w} | holding {self.pos:+g} Yes, fills {len(self.fills)}, held back {self.held} | {f.delay or 0:.0f} ms behind"
+        return f"{f.left:4.0f}s left | {k} | our fair {self.q.fair_yes if self.q else '--'} | BTC {f.btc or 0:,.2f} ({(f.btc or 0) - f.strike:+.2f}) with Coinbase {(self.spot or f.btc or 0) - f.strike:+.2f} vol {100 * self.vol:.0f}% | waiting {w} | holding {self.pos:+g} Yes, fills {len(self.fills)}, held back {self.held} | {f.delay or 0:.0f} ms behind"
 
-async def settle(rest, t, pos, cash, fills, held, top):
+async def settle(rest, t, pos, cash, fills, held, top, fee, sold, jumps):
     """reads which side won from Kalshi, then books the window"""
     for _ in range(200):
         try: r = (await asyncio.to_thread(rest._get, f"/markets/{t}"))["market"].get("result")
@@ -94,11 +128,12 @@ async def settle(rest, t, pos, cash, fills, held, top):
         if r in ("yes", "no"): break
         await asyncio.sleep(3)
     else: log(f"PAPER no result for {t}"); return
-    pnl = cash + (100 * pos if r == "yes" else 0); n = sum(x[3] for x in fills)
-    save(WINS, dict(market=t, result=r, fills=len(fills), contracts=round(n, 2), left_holding=round(pos, 2), most_held=round(top, 2), held_back=held, pnl_c=round(pnl, 1))); log(f"PAPER WINDOW {t[-15:]} finished {r}: {len(fills)} fills, {n:g} contracts, held {pos:+g} Yes at the end, {pnl:+.0f}c before fees")
+    pnl = cash + (100 * pos if r == "yes" else 0); n = sum(x[3] for x in fills); Y = [x for x in fills if x[1]]; N = [x for x in fills if not x[1]]; avg = lambda L: sum(x[2] * x[3] for x in L) / max(sum(x[3] for x in L), 0.01)
+    pairs = min(sum(x[3] for x in Y), sum(x[3] for x in N)); pair = avg(Y) + avg(N) if pairs else 0.0
+    save(WINS, dict(market=t, result=r, fills=len(fills), contracts=round(n, 2), left_holding=round(pos, 2), most_held=round(top, 2), held_back=held, pairs=round(pairs, 2), pair_cost=round(pair, 1), sold_at_cutoff=round(sold, 2), jumps=jumps, fee_c=round(fee, 1), pnl_c=round(pnl, 1))); log(f"PAPER WINDOW {t[-15:]} finished {r}: {len(fills)} fills, {n:g} contracts, {pairs:g} pairs costing {pair:.1f}c each, sold {sold:g} at the cutoff, settled {pos:+g} Yes, {jumps} jump pauses, {pnl:+.0f}c before fees, {pnl - fee:+.0f}c after")
 
 async def main():
-    f = Feed(); M = Maker(f); f.on_btc = M.on_price; windows = int(sys.argv[sys.argv.index("--windows") + 1]) if "--windows" in sys.argv else 10 ** 9; plain = f.on; jobs = []; state = dict(t=None, n=0)
+    f = Feed(); cb = Coinbase(log); M = Maker(f, cb); cb.on_tick = M.on_coinbase; cbt = asyncio.create_task(cb.run()); f.on_btc = M.on_price; windows = int(sys.argv[sys.argv.index("--windows") + 1]) if "--windows" in sys.argv else 10 ** 9; plain = f.on; jobs = []; state = dict(t=None, n=0)
     def on(d, now=None):
         now = now or time.time(); plain(d, now); t, m = d.get("type"), d.get("msg") or {}
         if m.get("market_ticker") != f.ticker or f.ticker != state["t"]: return
@@ -111,18 +146,19 @@ async def main():
         while True:
             await asyncio.sleep(0.02)
             if task.done(): task.result()
+            if cbt.done(): cbt.result()
             if state["t"] and (f.ticker != state["t"] or f.left <= 0):
-                jobs.append(asyncio.create_task(settle(f.rest, state["t"], M.pos, M.cash, M.fills, M.held, M.top))); state["t"] = None; state["n"] += 1; M.new_window()
+                jobs.append(asyncio.create_task(settle(f.rest, state["t"], M.pos, M.cash, M.fills, M.held, M.top, M.fee, M.sold, M.jumps))); state["t"] = None; state["n"] += 1; M.new_window()
                 if state["n"] >= windows: await asyncio.gather(*jobs); return
             if f.m and f.left > 0 and state["t"] is None: M.new_window(); state["t"] = f.ticker
-            M.advance(time.time())
+            M.advance(time.time()); M.cutoff(time.time())
             if int(time.time()) != tick: tick = int(time.time()); print(time.strftime("%H:%M:%S", time.gmtime()), M.line(), file=sec, flush=True)
 
 def report():
     W = list(csv.DictReader(open(WINS))) if os.path.exists(WINS) else []
     if not W: print("no finished paper windows yet"); return
-    p = [float(w["pnl_c"]) for w in W]; n = sum(float(w["contracts"]) for w in W); print(f"{len(W)} windows, {sum(x > 0 for x in p)} up, {n:g} contracts, {sum(p):+.0f}c before fees ({sum(p) / max(n, 1):+.2f}c a contract)")
-    for w in W[-8:]: print(w["market"][-15:], w["result"], w["contracts"], "contracts, held", w["left_holding"], f"{float(w['pnl_c']):+.0f}c")
+    p = [float(w["pnl_c"]) for w in W]; n = sum(float(w["contracts"]) for w in W); print(f"{len(W)} windows, {sum(x > 0 for x in p)} up, {n:g} contracts, {sum(p):+.0f}c before fees, {sum(p) - sum(float(w["fee_c"]) for w in W):+.0f}c after ({sum(p) / max(n, 1):+.2f}c a contract)")
+    for w in W[-8:]: print(w["market"][-15:], w["result"], w["contracts"], "contracts,", w["pairs"], "pairs at", w["pair_cost"] + "c, sold at cutoff", w["sold_at_cutoff"], "settled", w["left_holding"], f"{float(w['pnl_c']):+.0f}c")
 if __name__ == "__main__":
     if "--report" in sys.argv: report()
     else:
