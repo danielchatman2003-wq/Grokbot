@@ -51,14 +51,16 @@ class Feed:
         """everything here is live and fresh enough to trade on"""
         now = time.time(); b, a = self.book.best(); return bool(self.up and self.m and self.left > 0 and self.book.ready and b and a and b[0] < a[0] and now - self.btc_at < 3 and now - self.at < 3)
 
+    def count(self, d):
+        """market connection only: every message on a subscription is numbered, the answer to adding a window too. A hole means our book is wrong"""
+        if d.get("seq") and "sid" in d:
+            last = self.seq.get(d["sid"]); self.seq[d["sid"]] = d["seq"]
+            if last is not None and d["seq"] != last + 1: raise Gap(f"message {last + 1} is missing")
     def on(self, d, now=None):
         now = now or time.time(); t, m = d.get("type"), d.get("msg") or {}; self.n += 1
         if not str(t).startswith("cfb"): self.at = now
         if t == "error": raise RuntimeError(f"Kalshi refused a subscription: {m}")
         if t == "subscribed": self.subs.add(m.get("channel")); return
-        if "seq" in d and t in ("orderbook_snapshot", "orderbook_delta"):
-            last = self.seq.get(d["sid"]); self.seq[d["sid"]] = d["seq"]
-            if last is not None and d["seq"] != last + 1: raise Gap(f"message {last + 1} is missing")
         if t in ("orderbook_snapshot", "orderbook_delta", "trade") and m.get("market_ticker") != self.ticker: return      # the window before this one
         if t == "orderbook_snapshot": self.book.snapshot(m)
         elif t == "orderbook_delta":
@@ -105,10 +107,11 @@ class Feed:
                     while True:
                         if (not self.m or self.left <= 0) and finder is None: finder = asyncio.create_task(self.next_window())
                         if finder and finder.done(): self.m = finder.result(); finder = None; self.book = Book(); self.trades.clear(); log(f"WINDOW {self.ticker}, price to beat {self.strike:,.2f}, {self.left:.0f}s left")
-                        if self.m and on != self.ticker: on = self.ticker; k += 1; await self.sub(ws, 100 + k, channels=["orderbook_delta", "trade"], market_tickers=[on])
+                        if self.m and on != self.ticker: on = self.ticker; k += 1; asked = time.time(); await self.sub(ws, 100 + k, channels=["orderbook_delta", "trade"], market_tickers=[on])
+                        if on and on == self.ticker and not self.book.ready and time.time() - asked > 3: raise Gap("no order book came")
                         try: raw = await asyncio.wait_for(ws.recv(), 0.25)
                         except asyncio.TimeoutError: continue
-                        self.on(json.loads(raw))
+                        d = json.loads(raw); self.count(d); self.on(d)
             except (OSError, websockets.WebSocketException, asyncio.TimeoutError, Gap) as e: log(f"market feed dropped ({type(e).__name__}: {str(e)[:80]}), reconnecting")
             finally: self.up = False; self.book = Book()
             await asyncio.sleep(0.5)
